@@ -6,7 +6,11 @@ on:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -30,4 +34,5 @@ jobs:
         shell: pwsh
         env:
           FABLE_AUDITOR_PYTHON: python
+          FABLE_AUDITOR_POWERSHELL: pwsh
         run: python -m unittest discover -s tests
