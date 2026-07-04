@@ -1,7 +1,6 @@
-# Fable Auditor Bridge
+# Fable Checkpoint Bridge
 
-Fable Auditor Bridge lets a primary coding agent stay in control while invoking
-Claude Code/Fable as a sparse, high-cost auditor at important checkpoints.
+Sparse Claude Code/Fable audit checkpoints for autonomous coding agents.
 
 The intended workflow is:
 
