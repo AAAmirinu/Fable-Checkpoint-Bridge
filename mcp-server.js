@@ -1,0 +1,465 @@
+#!/usr/bin/env node
+"use strict";
+
+const { spawn } = require("child_process");
+const path = require("path");
+
+const DEFAULT_CWD = process.env.FABLE_AUDITOR_DEFAULT_CWD || process.cwd();
+const DEFAULT_SCRIPT =
+  process.env.FABLE_AUDITOR_SCRIPT ||
+  path.join(__dirname, "fable_audit.ps1");
+const MAX_OUTPUT_BYTES = 128 * 1024;
+
+let buffer = "";
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  while (true) {
+    const newline = buffer.indexOf("\n");
+    if (newline === -1) {
+      break;
+    }
+    const line = buffer.slice(0, newline).trim();
+    buffer = buffer.slice(newline + 1);
+    if (line) {
+      handleLine(line);
+    }
+  }
+});
+
+process.stdin.on("end", () => {
+  const line = buffer.trim();
+  buffer = "";
+  if (line) {
+    handleLine(line);
+  }
+});
+
+function handleLine(line) {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!message || typeof message !== "object" || message.id === undefined) {
+    return;
+  }
+  route(message).then(
+    (result) => send({ jsonrpc: "2.0", id: message.id, result }),
+    (error) =>
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: {
+          code: -32000,
+          message: error && error.message ? error.message : String(error),
+        },
+      }),
+  );
+}
+
+async function route(message) {
+  switch (message.method) {
+    case "initialize":
+      return {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "fable-auditor", version: "0.1.0" },
+      };
+    case "tools/list":
+      return { tools: toolDefinitions() };
+    case "tools/call":
+      return callTool(message.params || {});
+    default:
+      throw new Error(`Unsupported method: ${message.method}`);
+  }
+}
+
+function toolDefinitions() {
+  const runInputSchema = {
+    type: "object",
+    required: ["goal"],
+    properties: {
+      goal: { type: "string", description: "What Codex wants audited." },
+      preset: {
+        type: "string",
+        enum: ["minimal", "checkpoint", "diff", "final"],
+        default: "minimal",
+        description: "Context compression preset.",
+      },
+      model: {
+        type: "string",
+        default: "fable",
+        description: "Claude Code model alias or full model name.",
+      },
+      mode: {
+        type: "string",
+        enum: ["preflight", "mock", "call"],
+        default: "preflight",
+        description: "preflight spends no tokens; mock parses locally; call sends the packet to Claude Code.",
+      },
+      notes: { type: "string", description: "Extra compact context for the auditor." },
+      tag: { type: "string", description: "Optional artifact directory tag." },
+      auditKind: {
+        type: "string",
+        enum: ["review", "checkpoint"],
+        default: "review",
+        description: "checkpoint returns a Codex autonomy decision in addition to review findings.",
+      },
+      goalId: {
+        type: "string",
+        description: "Stable id used for per-goal live-call caps and duplicate packet detection.",
+      },
+      decisionQuestion: {
+        type: "string",
+        description: "Single decision question for checkpoint audits.",
+      },
+      decisionOptions: {
+        type: "array",
+        items: { type: "string" },
+        description: "2-4 options for checkpoint audits.",
+      },
+      preferredOption: {
+        type: "string",
+        description: "Codex's preferred checkpoint option.",
+      },
+      checkpointState: {
+        type: "string",
+        description: "Compact current state/progress note for checkpoint audits.",
+      },
+      evidenceAnchors: {
+        type: "array",
+        items: { type: "string" },
+        description: "Ground-truth anchors such as failing error text, exit codes, or diff stats.",
+      },
+      auditDepth: {
+        type: "string",
+        enum: ["quick", "standard", "deep", "max"],
+        default: "standard",
+        description: "Cost/quality depth profile independent of the context preset.",
+      },
+      contextProfile: {
+        type: "string",
+        enum: ["full", "no-file", "summary-only"],
+        default: "full",
+        description: "Context inclusion profile. summary-only/no-file help policy-sensitive max-depth audits.",
+      },
+      approvalMode: {
+        type: "string",
+        enum: ["single", "project"],
+        default: "single",
+        description: "single uses per-run approval; project requires persisted project policy.",
+      },
+      cwd: {
+        type: "string",
+        description:
+          "Workspace directory to audit. Defaults to the MCP server process cwd.",
+      },
+      outputProfile: {
+        type: "string",
+        enum: ["compact", "standard"],
+        description: "Output-length profile. Fable defaults to compact.",
+      },
+      maxBudgetUsd: { type: "string", description: "Claude Code max budget, e.g. 0.08." },
+      reservedOutputTokens: {
+        type: "integer",
+        minimum: 1,
+        description: "Output-token reserve used for Fable budget fit checks.",
+      },
+      allowBudgetRisk: {
+        type: "boolean",
+        default: false,
+        description: "Allow live calls even when budget is below the reserved-output minimum.",
+      },
+      maxLiveCallsPerGoal: {
+        type: "integer",
+        minimum: 0,
+        default: 3,
+        description: "Per-goal live call cap. 0 disables the cap.",
+      },
+      maxLiveCostPerGoalUsd: {
+        type: "string",
+        default: "2.00",
+        description: "Per-goal cumulative live cost cap. 0 disables the cap.",
+      },
+      allowRepeatPacket: {
+        type: "boolean",
+        default: false,
+        description: "Allow resending the same packet_sha256 for the same goalId.",
+      },
+      requireProjectApproval: {
+        type: "boolean",
+        default: false,
+        description: "Require project-policy.json before live calls.",
+      },
+      approveProjectLiveSend: {
+        type: "boolean",
+        default: false,
+        description: "Persist project-level approval before running.",
+      },
+      includeFile: {
+        type: "array",
+        items: { type: "string" },
+        description: "Files to include explicitly. Requires allowFileContentSend for live calls.",
+      },
+      allowGitMetadataSend: {
+        type: "boolean",
+        default: true,
+        description:
+          "Allow Claude/Fable calls to include git status/diff metadata. Defaults true by project policy.",
+      },
+      allowFileContentSend: {
+        type: "boolean",
+        default: true,
+        description:
+          "Allow Claude/Fable calls to include explicitly requested file content. Defaults true by project policy.",
+      },
+      allowCwdSend: {
+        type: "boolean",
+        default: true,
+        description:
+          "Allow Claude/Fable calls to include the workspace path. Defaults true by project policy.",
+      },
+      timeoutMs: {
+        type: "integer",
+        minimum: 1000,
+        maximum: 1800000,
+        default: 180000,
+      },
+    },
+  };
+  return [
+    {
+      name: "fable_audit_run",
+      description:
+        "Build a compact Fable/Claude Code audit packet, optionally call Claude Code, and write packet/report artifacts.",
+      inputSchema: runInputSchema,
+    },
+    {
+      name: "fable_audit_summarize_history",
+      description: "Summarize .ai/audits/index.jsonl as Markdown.",
+      inputSchema: { type: "object", properties: {} },
+    },
+    {
+      name: "fable_audit_approve_project",
+      description: "Persist project-level approval for Claude/Fable live audit sending.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string", description: "Project cwd to approve." },
+          timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
+        },
+      },
+    },
+    {
+      name: "fable_audit_latest_report",
+      description: "Return the latest Fable auditor report summary for a project or global index.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string", description: "Project cwd to inspect." },
+          timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
+        },
+      },
+    },
+  ];
+}
+
+async function callTool(params) {
+  const name = params.name;
+  const args = params.arguments || {};
+  const cwd = resolveCwd(args.cwd);
+  if (name === "fable_audit_approve_project") {
+    return runAudit(["--approve-project-live-send", "--emit-json-summary"], args.timeoutMs || 60000, cwd);
+  }
+  if (name === "fable_audit_latest_report") {
+    return runAudit(["--latest-report", "--emit-json-summary"], args.timeoutMs || 60000, cwd);
+  }
+  if (name === "fable_audit_summarize_history") {
+    return runAudit(["--summarize-history"], args.timeoutMs || 60000, cwd);
+  }
+  if (name === "fable_audit_run") {
+    return runAudit([...buildRunArgs(args), "--emit-json-summary"], args.timeoutMs || 180000, cwd);
+  }
+  throw new Error(`Unknown tool: ${name}`);
+}
+
+function buildRunArgs(input) {
+  const args = [
+    "--preset",
+    input.preset || "minimal",
+    "--goal",
+    String(input.goal || ""),
+    "--model",
+    input.model || "fable",
+  ];
+  if (input.notes) {
+    args.push("--notes", String(input.notes));
+  }
+  if (input.tag) {
+    args.push("--tag", String(input.tag));
+  }
+  if (input.auditKind) {
+    args.push("--audit-kind", String(input.auditKind));
+  }
+  if (input.goalId) {
+    args.push("--goal-id", String(input.goalId));
+  }
+  if (input.decisionQuestion) {
+    args.push("--decision-question", String(input.decisionQuestion));
+  }
+  for (const option of input.decisionOptions || []) {
+    args.push("--decision-option", String(option));
+  }
+  if (input.preferredOption) {
+    args.push("--preferred-option", String(input.preferredOption));
+  }
+  if (input.checkpointState) {
+    args.push("--checkpoint-state", String(input.checkpointState));
+  }
+  for (const anchor of input.evidenceAnchors || []) {
+    args.push("--evidence-anchor", String(anchor));
+  }
+  if (input.auditDepth) {
+    args.push("--audit-depth", String(input.auditDepth));
+  }
+  if (input.contextProfile) {
+    args.push("--context-profile", String(input.contextProfile));
+  }
+  if (input.approvalMode) {
+    args.push("--approval-mode", String(input.approvalMode));
+  }
+  if (input.outputProfile) {
+    args.push("--output-profile", String(input.outputProfile));
+  }
+  if (input.maxBudgetUsd) {
+    args.push("--max-budget-usd", String(input.maxBudgetUsd));
+  }
+  if (input.reservedOutputTokens) {
+    args.push("--reserved-output-tokens", String(input.reservedOutputTokens));
+  }
+  if (input.allowBudgetRisk) {
+    args.push("--allow-budget-risk");
+  }
+  if (input.maxLiveCallsPerGoal !== undefined) {
+    args.push("--max-live-calls-per-goal", String(input.maxLiveCallsPerGoal));
+  }
+  if (input.maxLiveCostPerGoalUsd !== undefined) {
+    args.push("--max-live-cost-per-goal-usd", String(input.maxLiveCostPerGoalUsd));
+  }
+  if (input.allowRepeatPacket) {
+    args.push("--allow-repeat-packet");
+  }
+  for (const filePath of input.includeFile || []) {
+    args.push("--include-file", String(filePath));
+  }
+  if (input.allowGitMetadataSend !== false) {
+    args.push("--allow-git-metadata-send");
+  }
+  if (input.allowFileContentSend !== false) {
+    args.push("--allow-file-content-send");
+  }
+  if (input.allowCwdSend !== false) {
+    args.push("--allow-cwd-send");
+  }
+  if (input.requireProjectApproval || input.approvalMode === "project") {
+    args.push("--require-project-approval");
+  }
+  if (input.approveProjectLiveSend) {
+    args.push("--approve-project-live-send");
+  }
+
+  const mode = input.mode || "preflight";
+  if (mode === "preflight") {
+    args.push("--preflight");
+  } else if (mode === "mock") {
+    args.push("--mock");
+  } else if (mode === "call") {
+    args.push("--call", "--allow-external-send");
+  } else {
+    throw new Error(`Unsupported mode: ${mode}`);
+  }
+  return args;
+}
+
+function resolveCwd(rawCwd) {
+  if (!rawCwd) {
+    return DEFAULT_CWD;
+  }
+  return path.resolve(String(rawCwd));
+}
+
+function runAudit(args, timeoutMs, cwd) {
+  return new Promise((resolve, reject) => {
+    const command = process.env.FABLE_AUDITOR_POWERSHELL || "powershell.exe";
+    const child = spawn(command, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", DEFAULT_SCRIPT, ...args], {
+      cwd,
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`fable_audit timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk) => {
+      stdout = capOutput(stdout + chunk.toString("utf8"));
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr = capOutput(stderr + chunk.toString("utf8"));
+    });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const summary = parseJsonSummary(stdout);
+      const text = [
+        `exit_code: ${code}`,
+        "",
+        "stdout:",
+        stdout || "(empty)",
+        "",
+        "stderr:",
+        stderr || "(empty)",
+      ].join("\n");
+      const isApprovalNeeded = summary && summary.terminal_reason === "needs_project_approval";
+      resolve({
+        content: [{ type: "text", text }],
+        structuredContent: summary || {},
+        isError: code !== 0 && !isApprovalNeeded,
+      });
+    });
+  });
+}
+
+function parseJsonSummary(stdout) {
+  const lines = stdout.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    if (!line.startsWith("JSON_SUMMARY: ")) {
+      continue;
+    }
+    try {
+      return JSON.parse(line.slice("JSON_SUMMARY: ".length));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function capOutput(text) {
+  if (Buffer.byteLength(text, "utf8") <= MAX_OUTPUT_BYTES) {
+    return text;
+  }
+  const suffix = text.slice(-MAX_OUTPUT_BYTES / 2);
+  return `[truncated to last ${MAX_OUTPUT_BYTES / 2} chars]\n${suffix}`;
+}
+
+function send(message) {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}

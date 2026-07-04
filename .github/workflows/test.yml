@@ -1,0 +1,33 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Python compile
+        shell: pwsh
+        run: python -m py_compile fable_audit.py
+
+      - name: Node syntax check
+        shell: pwsh
+        run: node --check mcp-server.js
+
+      - name: Unit tests
+        shell: pwsh
+        env:
+          FABLE_AUDITOR_PYTHON: python
+        run: python -m unittest discover -s tests

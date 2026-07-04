@@ -1,0 +1,922 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+MODULE_PATH = ROOT / "tools" / "fable-auditor" / "fable_audit.py"
+spec = importlib.util.spec_from_file_location("fable_audit", MODULE_PATH)
+assert spec and spec.loader
+fable_audit = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fable_audit)
+
+
+def json_summary_from_stdout(stdout: str) -> dict:
+    for line in reversed(stdout.splitlines()):
+        if line.startswith("JSON_SUMMARY: "):
+            return json.loads(line[len("JSON_SUMMARY: ") :])
+    raise AssertionError(f"JSON_SUMMARY line not found in stdout:\n{stdout}")
+
+
+def test_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    env["FABLE_AUDITOR_PYTHON"] = sys.executable
+    if extra:
+        env.update(extra)
+    return env
+
+
+class FableAuditTests(unittest.TestCase):
+    def test_redacts_common_secret_shapes(self) -> None:
+        text = (
+            "api_key=abc123 password: hunter2 Authorization: Bearer abcdefghijklmnopqrstuvwxyz\n"
+            "AKIAABCDEFGHIJKLMNOP ghp_abcdefghijklmnopqrstuvwxyz123456\n"
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
+        )
+        redacted = fable_audit.redact(text)
+        self.assertNotIn("abc123", redacted)
+        self.assertNotIn("hunter2", redacted)
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz", redacted)
+        self.assertNotIn("AKIAABCDEFGHIJKLMNOP", redacted)
+        self.assertNotIn("BEGIN PRIVATE KEY", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+    def test_cap_text_keeps_head_and_tail(self) -> None:
+        capped = fable_audit.cap_text("abcdefghij", 6, "sample")
+        self.assertIn("abc", capped)
+        self.assertIn("hij", capped)
+        self.assertIn("truncated 4 chars", capped)
+
+    def test_cap_text_zero_omits_all_content(self) -> None:
+        capped = fable_audit.cap_text("secret-body", 0, "sample")
+        self.assertNotIn("secret-body", capped)
+        self.assertIn("omitted", capped)
+
+    def test_read_included_files_refuses_outside_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            result = fable_audit.read_included_files(["../outside.txt"], cwd, 100)
+        self.assertEqual(result[0]["error"], "Refusing to read outside cwd")
+
+    def test_packet_stats_estimates_prompt_tokens(self) -> None:
+        packet = {"git": {"diff": {"stdout": "abcd"}}, "included_files": [{"content": "efgh"}]}
+        prompt = "a" * 9
+        stats = fable_audit.packet_stats(packet, prompt)
+        self.assertEqual(stats["estimated_prompt_tokens"], 3)
+        self.assertEqual(stats["diff_chars"], 4)
+        self.assertEqual(stats["included_file_chars"], 4)
+
+    def test_token_estimate_is_conservative_for_japanese(self) -> None:
+        self.assertGreaterEqual(fable_audit.estimate_tokens("これは日本語です"), 8)
+
+    def test_fable_plus_haiku_auxiliary_is_not_fallback(self) -> None:
+        telemetry = fable_audit.summarize_model_usage(
+            {
+                "total_cost_usd": 0.123,
+                "modelUsage": {
+                    "claude-haiku-4-5-20251001": {"inputTokens": 10, "outputTokens": 2, "costUSD": 0.001},
+                    "claude-fable-5": {"inputTokens": 100, "outputTokens": 50, "costUSD": 0.122},
+                },
+            },
+            "fable",
+        )
+        self.assertEqual(telemetry["fallback_status"], "none")
+        self.assertEqual(telemetry["expected_primary_model"], "claude-fable-5")
+        self.assertEqual(telemetry["actual_primary_models"], ["claude-fable-5"])
+        self.assertEqual(telemetry["auxiliary_models"], ["claude-haiku-4-5-20251001"])
+        self.assertEqual(telemetry["output_tokens"], 52)
+
+    def test_fable_requested_but_only_opus_is_fallback(self) -> None:
+        telemetry = fable_audit.summarize_model_usage(
+            {
+                "modelUsage": {
+                    "claude-opus-4-8": {"inputTokens": 100, "outputTokens": 40, "costUSD": 0.08},
+                },
+            },
+            "fable",
+        )
+        self.assertEqual(telemetry["fallback_status"], "fallback")
+        self.assertEqual(telemetry["fallback_models"], ["claude-opus-4-8"])
+
+    def test_fable_and_opus_together_is_mixed(self) -> None:
+        telemetry = fable_audit.summarize_model_usage(
+            {
+                "modelUsage": {
+                    "claude-fable-5": {"inputTokens": 100, "outputTokens": 40, "costUSD": 0.08},
+                    "claude-opus-4-8": {"inputTokens": 10, "outputTokens": 5, "costUSD": 0.01},
+                },
+            },
+            "claude-fable-5",
+        )
+        self.assertEqual(telemetry["fallback_status"], "mixed")
+        self.assertEqual(telemetry["actual_primary_models"], ["claude-fable-5", "claude-opus-4-8"])
+
+    def test_missing_model_usage_is_unknown(self) -> None:
+        telemetry = fable_audit.summarize_model_usage({"result": "{}"}, "fable")
+        self.assertEqual(telemetry["fallback_status"], "unknown")
+        self.assertEqual(telemetry["actual_primary_models"], [])
+
+    def test_compact_schema_limits_output_length(self) -> None:
+        schema = fable_audit.audit_schema_for_profile("compact")
+        self.assertEqual(schema["properties"]["summary"]["maxLength"], 800)
+        self.assertEqual(schema["properties"]["findings"]["maxItems"], 5)
+        finding_props = schema["properties"]["findings"]["items"]["properties"]
+        self.assertEqual(finding_props["title"]["maxLength"], 120)
+        self.assertEqual(finding_props["evidence"]["maxLength"], 300)
+        self.assertEqual(finding_props["recommendation"]["maxLength"], 400)
+        self.assertEqual(schema["properties"]["missing_evidence"]["maxItems"], 5)
+        self.assertEqual(schema["properties"]["next_actions"]["maxItems"], 5)
+        self.assertEqual(schema["properties"]["cost_control_notes"]["maxItems"], 5)
+
+    def test_checkpoint_schema_adds_autonomy_decision_fields(self) -> None:
+        schema = fable_audit.audit_schema_for_profile("compact", "checkpoint")
+        self.assertIn("autonomy_decision", schema["required"])
+        self.assertEqual(
+            schema["properties"]["autonomy_decision"]["enum"],
+            ["continue", "pivot", "stop", "ask_user", "escalate_budget"],
+        )
+        self.assertIn("grounding", schema["properties"])
+
+    def test_no_git_hide_cwd_minimal_packet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            args = fable_audit.parse_args(
+                [
+                    "--goal",
+                    "minimal",
+                    "--notes",
+                    "api_key=abc123",
+                    "--no-git",
+                    "--hide-cwd",
+                ]
+            )
+            packet = fable_audit.build_packet(args, cwd)
+        self.assertEqual(packet["cwd"], "[hidden]")
+        self.assertTrue(packet["git"]["omitted"])
+        self.assertEqual(packet["notes"], "api_key=[REDACTED]")
+        self.assertEqual(packet["included_files"], [])
+        prompt = fable_audit.build_prompt(packet)
+        preflight = fable_audit.preflight_checks(packet, prompt, args)
+        self.assertTrue(preflight["ok"], preflight)
+
+    def test_preflight_blocks_cwd_and_unsafe_claude_settings(self) -> None:
+        args = fable_audit.parse_args(
+            [
+                "--goal",
+                "unsafe settings",
+                "--no-git",
+                "--tools",
+                "Read",
+                "--permission-mode",
+                "default",
+                "--no-safe-mode",
+            ]
+        )
+        packet = {"cwd": "F:\\secret\\path", "git": {"omitted": True}, "included_files": []}
+        prompt = fable_audit.build_prompt(packet)
+        preflight = fable_audit.preflight_checks(packet, prompt, args)
+        self.assertFalse(preflight["ok"])
+        self.assertTrue(any("workspace path" in warning for warning in preflight["warnings"]))
+        self.assertTrue(any("tools" in issue for issue in preflight["issues"]))
+        self.assertTrue(any("permission mode" in issue for issue in preflight["issues"]))
+        self.assertTrue(any("safe-mode" in issue for issue in preflight["issues"]))
+
+    def test_minimal_preset_applies_safe_defaults(self) -> None:
+        args = fable_audit.parse_args(
+            [
+                "--preset",
+                "minimal",
+                "--goal",
+                "preset smoke",
+            ]
+        )
+        self.assertTrue(args.no_git)
+        self.assertTrue(args.hide_cwd)
+        self.assertEqual(args.audit_depth, "quick")
+        self.assertEqual(args.max_live_prompt_tokens, 2000)
+        self.assertEqual(args.max_input_chars, 6000)
+        self.assertLessEqual(float(args.max_budget_usd), 0.12)
+
+    def test_diff_preset_default_budget_passes_opus_fable_floor(self) -> None:
+        args = fable_audit.parse_args(
+            [
+                "--preset",
+                "diff",
+                "--goal",
+                "diff budget",
+            ]
+        )
+        self.assertGreaterEqual(float(args.max_budget_usd), fable_audit.DEFAULT_OPUS_FABLE_MIN_BUDGET_USD)
+
+    def test_audit_depth_profiles_expand_limits_and_output_profile(self) -> None:
+        quick = fable_audit.parse_args(["--goal", "quick", "--audit-depth", "quick"])
+        standard = fable_audit.parse_args(["--goal", "standard", "--audit-depth", "standard"])
+        deep = fable_audit.parse_args(["--goal", "deep", "--audit-depth", "deep"])
+        max_depth = fable_audit.parse_args(["--goal", "max", "--audit-depth", "max"])
+        self.assertEqual(quick.output_profile, "compact")
+        self.assertEqual(standard.output_profile, "compact")
+        self.assertEqual(deep.output_profile, "standard")
+        self.assertEqual(max_depth.output_profile, "standard")
+        self.assertLess(quick.max_live_prompt_tokens, standard.max_live_prompt_tokens)
+        self.assertLess(standard.max_live_prompt_tokens, deep.max_live_prompt_tokens)
+        self.assertLess(deep.max_live_prompt_tokens, max_depth.max_live_prompt_tokens)
+
+    def test_context_profile_summary_only_omits_git_and_file_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            (cwd / "details.txt").write_text("full local details", encoding="utf-8")
+            args = fable_audit.parse_args(
+                [
+                    "--goal",
+                    "summary only",
+                    "--audit-depth",
+                    "max",
+                    "--context-profile",
+                    "summary-only",
+                    "--include-file",
+                    "details.txt",
+                ]
+            )
+            packet = fable_audit.build_packet(args, cwd)
+        self.assertTrue(packet["git"]["omitted"])
+        self.assertEqual(packet["context_profile"], "summary-only")
+        self.assertNotIn("full local details", packet["included_files"][0]["content"])
+        self.assertIn("omitted", packet["included_files"][0]["content"])
+
+    def test_project_policy_applies_live_send_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            args = fable_audit.parse_args(
+                [
+                    "--goal",
+                    "policy",
+                    "--call",
+                    "--require-project-approval",
+                ]
+            )
+            self.assertFalse(args.allow_external_send)
+            fable_audit.write_project_policy(cwd)
+            policy = fable_audit.apply_project_policy_to_args(args, cwd)
+        self.assertIsNotNone(policy)
+        self.assertTrue(args.allow_external_send)
+        self.assertTrue(args.allow_git_metadata_send)
+        self.assertTrue(args.allow_file_content_send)
+        self.assertTrue(args.allow_cwd_send)
+
+    def test_fable_minimal_preflight_uses_compact_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            args = fable_audit.parse_args(
+                [
+                    "--preset",
+                    "minimal",
+                    "--model",
+                    "fable",
+                    "--goal",
+                    "fable preflight smoke",
+                ]
+            )
+            packet = fable_audit.build_packet(args, cwd)
+            prompt = fable_audit.build_prompt(packet)
+            preflight = fable_audit.preflight_checks(packet, prompt, args)
+        self.assertEqual(args.output_profile, "compact")
+        self.assertTrue(packet["git"]["omitted"])
+        self.assertTrue(preflight["ok"], preflight)
+
+    def test_checkpoint_packet_contains_decision_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            args = fable_audit.parse_args(
+                [
+                    "--preset",
+                    "checkpoint",
+                    "--goal",
+                    "autonomy checkpoint",
+                    "--decision-question",
+                    "Continue or pivot?",
+                    "--decision-option",
+                    "continue current plan",
+                    "--decision-option",
+                    "pivot to smaller scope",
+                    "--preferred-option",
+                    "continue current plan",
+                    "--evidence-anchor",
+                    "pytest exit code 0",
+                ]
+            )
+            packet = fable_audit.build_packet(args, cwd)
+            prompt = fable_audit.build_prompt(packet)
+        self.assertEqual(packet["audit_kind"], "checkpoint")
+        self.assertEqual(packet["checkpoint"]["decision_question"], "Continue or pivot?")
+        self.assertIn("autonomy_decision", prompt)
+
+    def test_preflight_warns_too_low_opus_budget(self) -> None:
+        args = fable_audit.parse_args(
+            [
+                "--preset",
+                "minimal",
+                "--goal",
+                "low budget",
+                "--max-budget-usd",
+                "0.02",
+            ]
+        )
+        packet = {"cwd": "[hidden]", "git": {"omitted": True}, "included_files": []}
+        prompt = fable_audit.build_prompt(packet)
+        preflight = fable_audit.preflight_checks(packet, prompt, args)
+        self.assertTrue(preflight["ok"])
+        self.assertTrue(any("budget" in warning.lower() for warning in preflight["warnings"]))
+
+    def test_live_budget_reserve_blocks_before_claude_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(Path(tmp) / "global")})
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                "--goal",
+                "budget reserve",
+                "--model",
+                "fable",
+                "--no-git",
+                "--hide-cwd",
+                "--call",
+                "--allow-external-send",
+                "--max-budget-usd",
+                "0.01",
+                "--emit-json-summary",
+                "--out-dir",
+                "audits",
+                "--tag",
+                "budget-reserve",
+            ]
+            completed = subprocess.run(
+                cmd,
+                cwd=tmp,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 68, completed.stderr + completed.stdout)
+            summary = json_summary_from_stdout(completed.stdout)
+            self.assertEqual(summary["terminal_reason"], "budget_reserve_insufficient")
+            self.assertEqual(summary["budget_estimate"]["budget_status"], "insufficient")
+
+    def test_live_history_gate_detects_duplicate_packet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            old_global = fable_audit.GLOBAL_AUDITOR_DIR
+            fable_audit.GLOBAL_AUDITOR_DIR = cwd / "global"
+            try:
+                args = fable_audit.parse_args(
+                    [
+                        "--goal",
+                        "duplicate goal",
+                        "--goal-id",
+                        "duplicate-goal",
+                        "--call",
+                        "--allow-external-send",
+                    ]
+                )
+                packet = {
+                    "goal": "duplicate goal",
+                    "goal_id": "duplicate-goal",
+                    "git": {"omitted": True},
+                    "included_files": [],
+                }
+                prompt = fable_audit.build_prompt(packet)
+                stats = fable_audit.packet_stats(packet, prompt)
+                fable_audit.append_jsonl(
+                    fable_audit.GLOBAL_AUDITOR_DIR / "global-index.jsonl",
+                    {
+                        "cwd": str(cwd),
+                        "run_dir": str(cwd / ".ai" / "audits" / "old"),
+                        "goal": "duplicate goal",
+                        "goal_id": "duplicate-goal",
+                        "packet_sha256": stats["packet_sha256"],
+                        "terminal_reason": "completed",
+                        "total_cost_usd": 0.12,
+                    },
+                )
+                gate = fable_audit.live_history_gate(cwd, packet, stats, args)
+            finally:
+                fable_audit.GLOBAL_AUDITOR_DIR = old_global
+        self.assertFalse(gate["ok"])
+        self.assertEqual(gate["terminal_reason"], "duplicate_packet")
+
+    def test_diff_preset_git_metadata_is_warning_not_blocker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                "--preset",
+                "diff",
+                "--goal",
+                "unit diff warning",
+                "--preflight",
+                "--out-dir",
+                "audits",
+                "--tag",
+                "unit-diff-warning",
+            ]
+            completed = subprocess.run(cmd, cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=test_env())
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            self.assertIn("git metadata", completed.stdout)
+            self.assertIn("Preflight: ok", completed.stdout)
+
+    def test_mock_mode_writes_structured_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                "--goal",
+                "unit mock",
+                "--mock",
+                "--out-dir",
+                "audits",
+                "--tag",
+                "unit-mock",
+            ]
+            completed = subprocess.run(cmd, cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=test_env())
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            run_files = list(Path(tmp).glob("audits/*unit-mock/run.json"))
+            self.assertEqual(len(run_files), 1)
+            run = json.loads(run_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(run["auditor_json"]["verdict"], "needs_more_evidence")
+            self.assertTrue((run_files[0].parent / "send-live.ps1").is_file())
+            report = (run_files[0].parent / "report.md").read_text(encoding="utf-8")
+            self.assertIn("Fallback status", report)
+            self.assertIn("Prompt SHA-256", report)
+            self.assertIn("Fable Output", report)
+
+    def test_checkpoint_mock_writes_autonomy_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(Path(tmp) / "global")})
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                "--preset",
+                "checkpoint",
+                "--goal",
+                "unit checkpoint mock",
+                "--decision-question",
+                "Continue?",
+                "--decision-option",
+                "continue",
+                "--decision-option",
+                "ask user",
+                "--mock",
+                "--emit-json-summary",
+                "--out-dir",
+                "audits",
+                "--tag",
+                "unit-checkpoint-mock",
+            ]
+            completed = subprocess.run(
+                cmd,
+                cwd=tmp,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            summary = json_summary_from_stdout(completed.stdout)
+            report = Path(summary["report_path"]).read_text(encoding="utf-8")
+        self.assertEqual(summary["autonomy_decision"], "continue")
+        self.assertIn("Autonomy decision: continue", report)
+
+    def test_powershell_wrapper_forwards_stdin_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                (
+                    "'stdin evidence marker' | & "
+                    f"'{ROOT / 'tools' / 'fable-auditor' / 'fable_audit.ps1'}' "
+                    "--goal 'stdin notes' --stdin-notes --no-git --hide-cwd "
+                    "--preflight --emit-json-summary --out-dir audits --tag stdin-notes"
+                ),
+            ]
+            completed = subprocess.run(cmd, cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=test_env())
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            summary = json_summary_from_stdout(completed.stdout)
+            packet = json.loads(Path(summary["packet_path"]).read_text(encoding="utf-8"))
+        self.assertIn("stdin evidence marker", packet["notes"])
+
+    def test_live_call_requires_external_send_ack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                "--goal",
+                "unit guard",
+                "--call",
+                "--out-dir",
+                "audits",
+                "--tag",
+                "unit-guard",
+            ]
+            completed = subprocess.run(cmd, cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=test_env())
+            self.assertEqual(completed.returncode, 64, completed.stderr + completed.stdout)
+            self.assertIn("Refusing live Claude call", completed.stdout)
+
+    def test_live_call_with_git_metadata_no_longer_blocks_in_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                "--goal",
+                "unit git warning",
+                "--preflight",
+                "--out-dir",
+                "audits",
+                "--tag",
+                "unit-git-warning",
+            ]
+            completed = subprocess.run(cmd, cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=test_env())
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            self.assertIn("git metadata", completed.stdout)
+            self.assertIn("workspace path", completed.stdout)
+
+    def test_require_project_approval_blocks_live_without_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(Path(tmp) / "global")})
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                "--goal",
+                "needs approval",
+                "--call",
+                "--require-project-approval",
+                "--emit-json-summary",
+                "--out-dir",
+                "audits",
+                "--tag",
+                "needs-approval",
+            ]
+            completed = subprocess.run(
+                cmd,
+                cwd=tmp,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 66, completed.stderr + completed.stdout)
+            summary = json_summary_from_stdout(completed.stdout)
+            self.assertEqual(summary["terminal_reason"], "needs_project_approval")
+            self.assertTrue(Path(summary["summary_path"]).is_file())
+            self.assertTrue(Path(summary["report_path"]).is_file())
+
+    def test_from_run_dir_reuses_existing_packet_for_mock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+            ]
+            dry = subprocess.run(
+                [
+                    *base_cmd,
+                    "--goal",
+                    "unit reusable dry run",
+                    "--out-dir",
+                    "audits",
+                    "--tag",
+                    "unit-reuse",
+                ],
+                cwd=tmp,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=test_env(),
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
+            run_dir = next(Path(tmp).glob("audits/*unit-reuse"))
+            before = json.loads((run_dir / "stats.json").read_text(encoding="utf-8"))
+
+            mock = subprocess.run(
+                [
+                    *base_cmd,
+                    "--from-run-dir",
+                    str(run_dir.relative_to(tmp)),
+                    "--mock",
+                ],
+                cwd=tmp,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=test_env(),
+            )
+            self.assertEqual(mock.returncode, 0, mock.stderr + mock.stdout)
+            after = json.loads((run_dir / "stats.json").read_text(encoding="utf-8"))
+            self.assertEqual(before["prompt_sha256"], after["prompt_sha256"])
+            self.assertIn("Reusing audit packet", mock.stdout)
+
+    def test_from_run_dir_blocks_prompt_hash_mismatch_for_live(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_cmd = [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+            ]
+            dry = subprocess.run(
+                [
+                    *base_cmd,
+                    "--preset",
+                    "minimal",
+                    "--goal",
+                    "unit hash dry run",
+                    "--out-dir",
+                    "audits",
+                    "--tag",
+                    "unit-hash",
+                ],
+                cwd=tmp,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=test_env(),
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
+            run_dir = next(Path(tmp).glob("audits/*unit-hash"))
+            prompt = run_dir / "prompt.md"
+            prompt.write_text(prompt.read_text(encoding="utf-8") + "\nchanged", encoding="utf-8")
+
+            live = subprocess.run(
+                [
+                    *base_cmd,
+                    "--from-run-dir",
+                    str(run_dir.relative_to(tmp)),
+                    "--call",
+                    "--allow-external-send",
+                ],
+                cwd=tmp,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=test_env(),
+            )
+            self.assertEqual(live.returncode, 65, live.stderr + live.stdout)
+            self.assertIn("hash mismatch", live.stdout)
+
+    def test_report_includes_model_telemetry_and_structured_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            args = fable_audit.parse_args(["--goal", "report smoke", "--model", "fable", "--no-git", "--hide-cwd"])
+            packet = {
+                "created_at": "2026-07-02T00:00:00+00:00",
+                "goal": "report smoke",
+                "preset": "custom",
+                "output_profile": "compact",
+                "requested_model": "fable",
+                "expected_primary_model": "claude-fable-5",
+                "git": {"omitted": True},
+                "included_files": [],
+                "notes": "",
+            }
+            prompt = fable_audit.build_prompt(packet)
+            stats = fable_audit.packet_stats(packet, prompt)
+            preflight = {"ok": True, "issues": [], "warnings": [], "stats": stats}
+            run_result = {
+                "returncode": 0,
+                "timed_out": False,
+                "duration_sec": 1.23,
+                "auditor_json": {
+                    "verdict": "approve",
+                    "confidence": "high",
+                    "summary": "Looks good.",
+                    "findings": [],
+                    "missing_evidence": [],
+                    "next_actions": ["Ship it."],
+                    "cost_control_notes": ["No extra Fable call needed."],
+                },
+                "model_telemetry": fable_audit.summarize_model_usage(
+                    {
+                        "total_cost_usd": 0.245477,
+                        "modelUsage": {
+                            "claude-haiku-4-5-20251001": {
+                                "inputTokens": 1,
+                                "outputTokens": 1,
+                                "costUSD": 0.0001,
+                            },
+                            "claude-fable-5": {
+                                "inputTokens": 10,
+                                "outputTokens": 20,
+                                "costUSD": 0.245377,
+                            },
+                        },
+                    },
+                    "fable",
+                ),
+            }
+            fable_audit.write_report(run_dir, packet, prompt, stats, preflight, run_result, args)
+            report = (run_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("Requested model | fable", report)
+        self.assertIn("Actual primary model(s) | claude-fable-5", report)
+        self.assertIn("Fallback status | none", report)
+        self.assertIn("$0.245477", report)
+        self.assertIn(stats["prompt_sha256"], report)
+        self.assertIn("Looks good.", report)
+
+    def test_budget_exceeded_summary_and_report_include_partial_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            old_global = fable_audit.GLOBAL_AUDITOR_DIR
+            fable_audit.GLOBAL_AUDITOR_DIR = cwd / "global"
+            try:
+                run_dir = cwd / ".ai" / "audits" / "partial"
+                run_dir.mkdir(parents=True)
+                args = fable_audit.parse_args(["--goal", "partial", "--model", "fable", "--no-git", "--hide-cwd"])
+                packet = {
+                    "created_at": "2026-07-02T00:00:00+00:00",
+                    "goal": "partial",
+                    "preset": "custom",
+                    "audit_depth": args.audit_depth,
+                    "output_profile": args.output_profile,
+                    "requested_model": "fable",
+                    "expected_primary_model": "claude-fable-5",
+                    "git": {"omitted": True},
+                    "included_files": [],
+                    "notes": "",
+                }
+                prompt = fable_audit.build_prompt(packet)
+                stats = fable_audit.packet_stats(packet, prompt)
+                preflight = {"ok": True, "issues": [], "warnings": [], "stats": stats}
+                run_result = {
+                    "returncode": 1,
+                    "timed_out": False,
+                    "auditor_text": "partial reasoning before budget stop",
+                    "claude_json": {"errors": ["Reached maximum budget ($0.25)"]},
+                    "model_telemetry": fable_audit.summarize_model_usage(
+                        {
+                            "total_cost_usd": 0.25,
+                            "modelUsage": {
+                                "claude-fable-5": {
+                                    "inputTokens": 100,
+                                    "outputTokens": 4280,
+                                    "costUSD": 0.25,
+                                }
+                            },
+                        },
+                        "fable",
+                    ),
+                }
+                summary = fable_audit.finalize_run_artifacts(
+                    cwd,
+                    run_dir,
+                    packet,
+                    prompt,
+                    stats,
+                    preflight,
+                    run_result,
+                    args,
+                    fable_audit.detect_terminal_reason(run_result, args, preflight),
+                )
+                report = (run_dir / "report.md").read_text(encoding="utf-8")
+                global_index = fable_audit.GLOBAL_AUDITOR_DIR / "global-index.jsonl"
+                self.assertEqual(summary["terminal_reason"], "max_budget")
+                self.assertIn("budget_estimate", summary)
+                self.assertIn("partial reasoning before budget stop", report)
+                self.assertTrue(Path(summary["summary_path"]).is_file())
+                self.assertTrue(Path(summary["partial_output_path"]).is_file())
+                self.assertTrue(Path(summary["partial_output_json_path"]).is_file())
+                self.assertTrue((cwd / ".ai" / "audits" / "latest-summary.json").is_file())
+                self.assertTrue(global_index.is_file())
+            finally:
+                fable_audit.GLOBAL_AUDITOR_DIR = old_global
+
+    def test_structured_output_failure_flags_parse_error_and_errors(self) -> None:
+        self.assertTrue(fable_audit.has_structured_output_failure({"parse_error": "bad json"}))
+        self.assertTrue(fable_audit.has_structured_output_failure({"claude_json": {"errors": ["refused"]}}))
+        self.assertTrue(fable_audit.has_structured_output_failure({"claude_json": {"result": "not json"}}))
+        self.assertFalse(
+            fable_audit.has_structured_output_failure(
+                {
+                    "claude_json": {},
+                    "auditor_json": {
+                        "verdict": "approve",
+                    },
+                }
+            )
+        )
+
+    def test_history_index_and_summary_reports_fallback_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_dir = cwd / ".ai" / "audits" / "run"
+            run_dir.mkdir(parents=True)
+            packet = {
+                "created_at": "2026-07-02T00:00:00+00:00",
+                "goal": "history smoke",
+                "preset": "minimal",
+                "requested_model": "fable",
+                "expected_primary_model": "claude-fable-5",
+            }
+            stats = {"estimated_prompt_tokens": 123}
+            run_result = {
+                "auditor_json": {"verdict": "approve"},
+                "model_telemetry": {
+                    "requested_model": "fable",
+                    "expected_primary_model": "claude-fable-5",
+                    "fallback_status": "fallback",
+                    "actual_models": ["claude-opus-4-8"],
+                    "actual_primary_models": ["claude-opus-4-8"],
+                    "total_cost_usd": 0.1,
+                    "output_tokens": 42,
+                },
+            }
+            fable_audit.append_history_index(cwd, run_dir, packet, stats, run_result)
+            summary = fable_audit.summarize_history(cwd)
+        self.assertIn("Fable requested runs: 1", summary)
+        self.assertIn("Opus fallback count: 1", summary)
+        self.assertIn("Opus fallback rate: 100.0%", summary)
+
+    def test_mcp_run_uses_cwd_for_relative_include_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            (cwd / "evidence.txt").write_text("relative evidence", encoding="utf-8")
+            env = test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(cwd / "global")})
+            request = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "fable_audit_run",
+                    "arguments": {
+                        "goal": "mcp cwd include",
+                        "preset": "minimal",
+                        "auditDepth": "quick",
+                        "model": "fable",
+                        "mode": "preflight",
+                        "cwd": str(cwd),
+                        "tag": "mcp-cwd-include",
+                        "includeFile": ["evidence.txt"],
+                    },
+                },
+            }
+            completed = subprocess.run(
+                ["node", str(ROOT / "tools" / "fable-auditor" / "mcp-server.js")],
+                input=json.dumps(request) + "\n",
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=120,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            response = json.loads(completed.stdout.splitlines()[-1])
+            structured = response["result"]["structuredContent"]
+            packet = json.loads(Path(structured["packet_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(structured["terminal_reason"], "preflight_ok")
+        self.assertEqual(packet["included_files"][0]["path"], "evidence.txt")
+        self.assertIn("relative evidence", packet["included_files"][0]["content"])
+
+
+if __name__ == "__main__":
+    unittest.main()

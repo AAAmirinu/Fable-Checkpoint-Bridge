@@ -1,0 +1,26 @@
+{
+  "name": "fable-auditor-bridge",
+  "version": "0.1.0",
+  "description": "MCP server and CLI bridge for sparse Claude Code/Fable audit checkpoints.",
+  "license": "MIT",
+  "type": "commonjs",
+  "bin": {
+    "fable-auditor-mcp": "./mcp-server.js"
+  },
+  "files": [
+    "mcp-server.js",
+    "fable_audit.py",
+    "fable_audit.ps1",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "RELEASE_CHECKLIST.md"
+  ],
+  "scripts": {
+    "check": "node --check mcp-server.js",
+    "test": "python -m unittest discover -s tests"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
