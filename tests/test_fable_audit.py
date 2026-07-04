@@ -10,8 +10,10 @@ import tempfile
 import unittest
 
 
-ROOT = Path(__file__).resolve().parents[3]
-MODULE_PATH = ROOT / "tools" / "fable-auditor" / "fable_audit.py"
+ROOT = Path(__file__).resolve().parents[1]
+MODULE_PATH = ROOT / "fable_audit.py"
+SCRIPT_PATH = ROOT / "fable_audit.ps1"
+POWERSHELL_BIN = os.environ.get("FABLE_AUDITOR_POWERSHELL") or ("powershell" if sys.platform == "win32" else "pwsh")
 spec = importlib.util.spec_from_file_location("fable_audit", MODULE_PATH)
 assert spec and spec.loader
 fable_audit = importlib.util.module_from_spec(spec)
@@ -31,6 +33,22 @@ def test_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     return env
+
+
+def powershell_file_args(script_path: Path) -> list[str]:
+    args = [POWERSHELL_BIN, "-NoProfile"]
+    if sys.platform == "win32":
+        args.extend(["-ExecutionPolicy", "Bypass"])
+    args.extend(["-File", str(script_path)])
+    return args
+
+
+def powershell_command_args(command: str) -> list[str]:
+    args = [POWERSHELL_BIN, "-NoProfile"]
+    if sys.platform == "win32":
+        args.extend(["-ExecutionPolicy", "Bypass"])
+    args.extend(["-Command", command])
+    return args
 
 
 class FableAuditTests(unittest.TestCase):
@@ -338,12 +356,7 @@ class FableAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(Path(tmp) / "global")})
             cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
                 "--goal",
                 "budget reserve",
                 "--model",
@@ -418,12 +431,7 @@ class FableAuditTests(unittest.TestCase):
     def test_diff_preset_git_metadata_is_warning_not_blocker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
                 "--preset",
                 "diff",
                 "--goal",
@@ -442,12 +450,7 @@ class FableAuditTests(unittest.TestCase):
     def test_mock_mode_writes_structured_result(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
                 "--goal",
                 "unit mock",
                 "--mock",
@@ -472,12 +475,7 @@ class FableAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(Path(tmp) / "global")})
             cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
                 "--preset",
                 "checkpoint",
                 "--goal",
@@ -511,19 +509,12 @@ class FableAuditTests(unittest.TestCase):
 
     def test_powershell_wrapper_forwards_stdin_notes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                (
-                    "'stdin evidence marker' | & "
-                    f"'{ROOT / 'tools' / 'fable-auditor' / 'fable_audit.ps1'}' "
-                    "--goal 'stdin notes' --stdin-notes --no-git --hide-cwd "
-                    "--preflight --emit-json-summary --out-dir audits --tag stdin-notes"
-                ),
-            ]
+            cmd = powershell_command_args(
+                "'stdin evidence marker' | & "
+                f"'{SCRIPT_PATH}' "
+                "--goal 'stdin notes' --stdin-notes --no-git --hide-cwd "
+                "--preflight --emit-json-summary --out-dir audits --tag stdin-notes"
+            )
             completed = subprocess.run(cmd, cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=test_env())
             self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
             summary = json_summary_from_stdout(completed.stdout)
@@ -533,12 +524,7 @@ class FableAuditTests(unittest.TestCase):
     def test_live_call_requires_external_send_ack(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
                 "--goal",
                 "unit guard",
                 "--call",
@@ -554,12 +540,7 @@ class FableAuditTests(unittest.TestCase):
     def test_live_call_with_git_metadata_no_longer_blocks_in_preflight(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
                 "--goal",
                 "unit git warning",
                 "--preflight",
@@ -577,12 +558,7 @@ class FableAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(Path(tmp) / "global")})
             cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
                 "--goal",
                 "needs approval",
                 "--call",
@@ -610,12 +586,7 @@ class FableAuditTests(unittest.TestCase):
     def test_from_run_dir_reuses_existing_packet_for_mock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base_cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
             ]
             dry = subprocess.run(
                 [
@@ -655,15 +626,52 @@ class FableAuditTests(unittest.TestCase):
             self.assertEqual(before["prompt_sha256"], after["prompt_sha256"])
             self.assertIn("Reusing audit packet", mock.stdout)
 
+    def test_from_run_dir_accepts_absolute_path_outside_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as project_tmp, tempfile.TemporaryDirectory() as out_tmp:
+            project = Path(project_tmp)
+            run_dir = Path(out_tmp) / "audit-run"
+            run_dir.mkdir()
+            packet = {
+                "created_at": "2026-07-04T00:00:00+00:00",
+                "goal": "absolute run dir",
+                "git": {"omitted": True},
+                "included_files": [],
+            }
+            prompt = fable_audit.build_prompt(packet)
+            fable_audit.write_json(run_dir / "packet.json", packet)
+            (run_dir / "prompt.md").write_text(prompt + "\n", encoding="utf-8")
+            resolved = fable_audit.resolve_run_dir(project, str(run_dir))
+        self.assertEqual(resolved, run_dir.resolve())
+
+    def test_from_run_dir_rejects_relative_escape_outside_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as project_tmp, tempfile.TemporaryDirectory() as out_tmp:
+            project = Path(project_tmp)
+            run_dir = Path(out_tmp) / "audit-run"
+            run_dir.mkdir()
+            fable_audit.write_json(run_dir / "packet.json", {"goal": "escape"})
+            (run_dir / "prompt.md").write_text("prompt\n", encoding="utf-8")
+            relative_escape = os.path.relpath(run_dir, project)
+            self.assertTrue(relative_escape.startswith(".."))
+            with self.assertRaises(SystemExit):
+                fable_audit.resolve_run_dir(project, relative_escape)
+
+    def test_write_send_script_handles_run_dir_outside_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as project_tmp, tempfile.TemporaryDirectory() as out_tmp:
+            project = Path(project_tmp)
+            run_dir = Path(out_tmp) / "audit-run"
+            run_dir.mkdir()
+            fable_audit.write_send_script(run_dir, project)
+            send_live = (run_dir / "send-live.ps1").read_text(encoding="utf-8")
+        self.assertIn("$ProjectRoot", send_live)
+        self.assertIn("$BridgePs1", send_live)
+        self.assertIn(str(run_dir.resolve()).replace("'", "''"), send_live)
+        self.assertIn("Get-Command python3", send_live)
+        self.assertNotIn("tools\\fable-auditor", send_live)
+
     def test_from_run_dir_blocks_prompt_hash_mismatch_for_live(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base_cmd = [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ROOT / "tools" / "fable-auditor" / "fable_audit.ps1"),
+                *powershell_file_args(SCRIPT_PATH),
             ]
             dry = subprocess.run(
                 [
@@ -846,6 +854,25 @@ class FableAuditTests(unittest.TestCase):
             )
         )
 
+    def test_terminal_reason_does_not_mark_policy_word_in_successful_output_as_blocked(self) -> None:
+        args = fable_audit.parse_args(["--goal", "policy word", "--no-git", "--hide-cwd"])
+        run_result = {
+            "returncode": 0,
+            "timed_out": False,
+            "auditor_json": {
+                "verdict": "approve",
+                "confidence": "medium",
+                "summary": "The project policy wording is acceptable.",
+                "findings": [],
+                "missing_evidence": [],
+                "next_actions": [],
+                "cost_control_notes": [],
+            },
+            "claude_json": {"result": "{\"summary\":\"project policy\"}"},
+            "model_telemetry": {"fallback_status": "none"},
+        }
+        self.assertEqual(fable_audit.detect_terminal_reason(run_result, args, {"ok": True}), "completed")
+
     def test_history_index_and_summary_reports_fallback_counts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
@@ -901,7 +928,7 @@ class FableAuditTests(unittest.TestCase):
                 },
             }
             completed = subprocess.run(
-                ["node", str(ROOT / "tools" / "fable-auditor" / "mcp-server.js")],
+                ["node", str(ROOT / "mcp-server.js")],
                 input=json.dumps(request) + "\n",
                 text=True,
                 stdout=subprocess.PIPE,

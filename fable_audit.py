@@ -1121,10 +1121,10 @@ def detect_terminal_reason(run_result: dict[str, Any] | None, args: argparse.Nam
         return "timeout"
     if "maximum budget" in joined_errors.lower() or "max budget" in joined_errors.lower() or "maximum budget" in stdout_text.lower():
         return "max_budget"
-    policy_text = f"{joined_errors}\n{stdout_text}\n{run_result.get('stderr_excerpt', '')}".lower()
-    if any(marker in policy_text for marker in ("policy", "permission", "not allowed", "refus", "safety")):
-        return "policy_blocked"
     if run_result.get("returncode") not in (None, 0):
+        policy_text = f"{joined_errors}\n{run_result.get('stderr_excerpt', '')}".lower()
+        if any(marker in policy_text for marker in ("policy", "permission", "not allowed", "refus", "safety")):
+            return "policy_blocked"
         return "claude_error"
     telemetry = run_result.get("model_telemetry") if isinstance(run_result, dict) else {}
     if isinstance(telemetry, dict) and telemetry.get("fallback_status") in {"fallback", "mixed"}:
@@ -1644,8 +1644,16 @@ def write_send_script(
     approval_mode: str = "single",
     max_live_prompt_tokens: int = 1_000,
 ) -> None:
-    relative = str(run_dir.relative_to(cwd)).replace("/", "\\")
-    root = str(cwd).replace("'", "''")
+    resolved_run_dir = run_dir.resolve()
+    resolved_cwd = cwd.resolve()
+    try:
+        run_dir_arg = str(resolved_run_dir.relative_to(resolved_cwd))
+    except ValueError:
+        run_dir_arg = str(resolved_run_dir)
+    project_root = str(resolved_cwd).replace("'", "''")
+    bridge_ps1 = str(Path(__file__).resolve().with_name("fable_audit.ps1")).replace("'", "''")
+    bridge_py = str(Path(__file__).resolve()).replace("'", "''")
+    run_dir_arg = run_dir_arg.replace("'", "''")
     profile = output_profile.replace("'", "''")
     kind = audit_kind.replace("'", "''")
     depth = audit_depth.replace("'", "''")
@@ -1655,20 +1663,42 @@ def write_send_script(
         [
             f'param([string] $Model = "opus", [string] $Budget = "0.08", [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens})',
             "$ErrorActionPreference = \"Stop\"",
-            f"$Root = '{root}'",
-            "& (Join-Path $Root 'tools\\fable-auditor\\fable_audit.ps1') `",
-            f"  --from-run-dir \"{relative}\" `",
-            "  --model $Model `",
-            "  --output-profile $OutputProfile `",
-            "  --audit-kind $AuditKind `",
-            "  --audit-depth $AuditDepth `",
-            "  --context-profile $ContextProfile `",
-            "  --approval-mode $ApprovalMode `",
-            "  --max-budget-usd $Budget `",
-            "  --timeout-sec 120 `",
-            "  --max-live-prompt-tokens $MaxLivePromptTokens `",
-            "  --allow-external-send `",
-            "  --call",
+            f"$ProjectRoot = '{project_root}'",
+            f"$BridgePs1 = '{bridge_ps1}'",
+            f"$BridgePy = '{bridge_py}'",
+            f"$RunDir = '{run_dir_arg}'",
+            "$CommonArgs = @(",
+            "  '--from-run-dir', $RunDir,",
+            "  '--model', $Model,",
+            "  '--output-profile', $OutputProfile,",
+            "  '--audit-kind', $AuditKind,",
+            "  '--audit-depth', $AuditDepth,",
+            "  '--context-profile', $ContextProfile,",
+            "  '--approval-mode', $ApprovalMode,",
+            "  '--max-budget-usd', $Budget,",
+            "  '--timeout-sec', '120',",
+            "  '--max-live-prompt-tokens', $MaxLivePromptTokens,",
+            "  '--allow-external-send',",
+            "  '--call'",
+            ")",
+            "Push-Location $ProjectRoot",
+            "try {",
+            "  if (Test-Path -LiteralPath $BridgePs1) {",
+            "    & $BridgePs1 @CommonArgs",
+            "  } else {",
+            "    $Python = $env:FABLE_AUDITOR_PYTHON",
+            "    if (-not $Python) {",
+            "      $PythonCommand = Get-Command python -ErrorAction SilentlyContinue",
+            "      if (-not $PythonCommand) { $PythonCommand = Get-Command python3 -ErrorAction SilentlyContinue }",
+            "      if (-not $PythonCommand) { $PythonCommand = Get-Command py -ErrorAction SilentlyContinue }",
+            "      if (-not $PythonCommand) { throw 'Python executable not found. Set FABLE_AUDITOR_PYTHON.' }",
+            "      $Python = $PythonCommand.Source",
+            "    }",
+            "    & $Python $BridgePy @CommonArgs",
+            "  }",
+            "} finally {",
+            "  Pop-Location",
+            "}",
             "",
         ]
     )
@@ -1962,11 +1992,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def resolve_run_dir(cwd: Path, raw_path: str) -> Path:
-    run_dir = (cwd / raw_path).resolve()
-    try:
-        run_dir.relative_to(cwd)
-    except ValueError:
-        raise SystemExit("--from-run-dir must stay inside the current workspace")
+    raw = Path(raw_path)
+    if raw.is_absolute():
+        run_dir = raw.resolve()
+    else:
+        run_dir = (cwd / raw).resolve()
+        try:
+            run_dir.relative_to(cwd.resolve())
+        except ValueError:
+            raise SystemExit("--from-run-dir relative paths must stay inside the current workspace; use an absolute path for external run dirs.")
     if not (run_dir / "packet.json").is_file() or not (run_dir / "prompt.md").is_file():
         raise SystemExit("--from-run-dir must contain packet.json and prompt.md")
     return run_dir

@@ -64,6 +64,8 @@ node --check .\mcp-server.js
 
 Add an MCP server entry that points to the cloned checkout:
 
+Windows:
+
 ```toml
 [mcp_servers.fable_auditor]
 command = "node"
@@ -74,9 +76,32 @@ FABLE_AUDITOR_DEFAULT_CWD = "C:\\path\\to\\your\\project"
 FABLE_AUDITOR_SCRIPT = "C:\\path\\to\\fable-auditor\\fable_audit.ps1"
 ```
 
+macOS / Linux:
+
+```toml
+[mcp_servers.fable_auditor]
+command = "node"
+args = ["/path/to/fable-auditor/mcp-server.js"]
+
+[mcp_servers.fable_auditor.env]
+FABLE_AUDITOR_DEFAULT_CWD = "/path/to/your/project"
+FABLE_AUDITOR_SCRIPT = "/path/to/fable-auditor/fable_audit.ps1"
+FABLE_AUDITOR_POWERSHELL = "pwsh"
+```
+
 If `FABLE_AUDITOR_DEFAULT_CWD` is omitted, the MCP server uses its process
 working directory. For multi-project use, pass `cwd` in each `fable_audit_run`
 call.
+
+On macOS, install PowerShell Core if `pwsh` is not already available:
+
+```bash
+brew install powershell
+```
+
+On Linux, install PowerShell Core using the package instructions for your
+distribution. The MCP server defaults to `powershell.exe` on Windows and `pwsh`
+elsewhere. Set `FABLE_AUDITOR_POWERSHELL` if your executable has a custom path.
 
 ## Basic CLI Usage
 

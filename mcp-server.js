@@ -393,8 +393,16 @@ function resolveCwd(rawCwd) {
 
 function runAudit(args, timeoutMs, cwd) {
   return new Promise((resolve, reject) => {
-    const command = process.env.FABLE_AUDITOR_POWERSHELL || "powershell.exe";
-    const child = spawn(command, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", DEFAULT_SCRIPT, ...args], {
+    // Windows PowerShell is powershell.exe; PowerShell Core on macOS/Linux is pwsh.
+    // FABLE_AUDITOR_POWERSHELL remains the explicit override for custom installs.
+    const command =
+      process.env.FABLE_AUDITOR_POWERSHELL || (process.platform === "win32" ? "powershell.exe" : "pwsh");
+    const powerShellArgs = ["-NoProfile"];
+    if (process.platform === "win32") {
+      powerShellArgs.push("-ExecutionPolicy", "Bypass");
+    }
+    powerShellArgs.push("-File", DEFAULT_SCRIPT, ...args);
+    const child = spawn(command, powerShellArgs, {
       cwd,
       windowsHide: true,
     });
