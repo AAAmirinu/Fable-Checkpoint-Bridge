@@ -165,6 +165,7 @@ LIVE_ATTEMPT_TERMINAL_REASONS = {
     "claude_error",
     "timeout",
     "policy_blocked",
+    "external_review_blocked",
 }
 
 
@@ -1123,6 +1124,8 @@ def detect_terminal_reason(run_result: dict[str, Any] | None, args: argparse.Nam
         return "max_budget"
     if run_result.get("returncode") not in (None, 0):
         policy_text = f"{joined_errors}\n{run_result.get('stderr_excerpt', '')}".lower()
+        if any(marker in policy_text for marker in ("sandbox", "approval", "escalation", "external review")):
+            return "external_review_blocked"
         if any(marker in policy_text for marker in ("policy", "permission", "not allowed", "refus", "safety")):
             return "policy_blocked"
         return "claude_error"
@@ -1187,6 +1190,7 @@ def build_run_summary(
         "run_dir": str(run_dir),
         "report_path": str(report_path),
         "summary_path": str(summary_path),
+        **manual_handoff_info(run_dir, cwd, args),
         "packet_path": str(run_dir / "packet.json"),
         "prompt_path": str(run_dir / "prompt.md"),
         "created_at": packet.get("created_at"),
@@ -1430,6 +1434,34 @@ def emit_json_summary(summary: dict[str, Any]) -> None:
     print("JSON_SUMMARY: " + json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
 
 
+def shell_quote_single(text: Any) -> str:
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def manual_handoff_info(run_dir: Path, cwd: Path, args: argparse.Namespace) -> dict[str, Any]:
+    send_live_script = run_dir / "send-live.ps1"
+    try:
+        relative_script = str(send_live_script.relative_to(cwd))
+    except ValueError:
+        relative_script = str(send_live_script)
+    budget = str(getattr(args, "max_budget_usd", "0.08"))
+    model = str(getattr(args, "model", "fable"))
+    command = (
+        f"& {shell_quote_single(relative_script)} "
+        f"-Model {shell_quote_single(model)} "
+        f"-Budget {shell_quote_single(budget)}"
+    )
+    return {
+        "send_live_script": str(send_live_script),
+        "send_live_command": command,
+        "manual_handoff_supported": True,
+        "manual_handoff_note": (
+            "Run send-live.ps1 from a trusted local terminal or Claude Code session "
+            "when Codex sandbox escalation blocks live calls."
+        ),
+    }
+
+
 def write_report(
     run_dir: Path,
     packet: dict[str, Any],
@@ -1456,6 +1488,7 @@ def write_report(
     duration = (run_result or {}).get("duration_sec", "n/a")
     if isinstance(duration, (int, float)):
         duration = f"{duration:.2f}s"
+    handoff = manual_handoff_info(run_dir, Path.cwd().resolve(), args)
     lines = [
         "# Fable Auditor Report",
         "",
@@ -1527,6 +1560,18 @@ def write_report(
         "- [claude_stderr.txt](claude_stderr.txt)",
         "- [partial_output.md](partial_output.md)",
         "- [partial_output.json](partial_output.json)",
+        "",
+        "## Manual Live Handoff",
+        "",
+        "If Codex sandbox or approval review blocks a live call, run the generated script from a trusted local terminal.",
+        "",
+        "```powershell",
+        handoff["send_live_command"],
+        "```",
+        "",
+        f"- Script: [send-live.ps1](send-live.ps1)",
+        f"- Absolute script path: `{handoff['send_live_script']}`",
+        "- After it completes, give Codex the updated `report.md` or `summary.json` path.",
     ]
     (run_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -2100,10 +2145,13 @@ def main(argv: list[str]) -> int:
         args.approval_mode,
         args.max_live_prompt_tokens,
     )
+    handoff = manual_handoff_info(run_dir, cwd, args)
 
     print(f"Audit packet: {run_dir / 'packet.json'}")
     print(f"Report: {run_dir / 'report.md'}")
     print(f"Summary: {run_dir / 'summary.json'}")
+    print(f"Send-live script: {handoff['send_live_script']}")
+    print(f"Manual live command: {handoff['send_live_command']}")
     print(f"Prompt chars: {stats['prompt_chars']} (~{stats['estimated_prompt_tokens']} tokens)")
     print(f"Prompt sha256: {stats['prompt_sha256']}")
     print(f"Audit depth: {args.audit_depth}")

@@ -138,6 +138,41 @@ python .\fable_audit.py `
 The bridge refuses live calls unless `--allow-external-send` is present or a
 project policy is explicitly required and approved.
 
+## Manual Live Handoff
+
+Some agent sandboxes or approval reviewers may reject live external calls even
+when the user has explicitly approved the audit. In that case, use the bridge as
+a handoff generator:
+
+1. Run `preflight` or a non-live packet build from the agent.
+2. Review `packet.json` and `prompt.md`.
+3. Run the generated `send-live.ps1` from a trusted local terminal or Claude
+   Code session.
+4. Give the updated `report.md` or `summary.json` path back to the agent.
+
+Every run prints and records:
+
+- `send_live_script`
+- `send_live_command`
+- `manual_handoff_supported`
+
+The same fields are present in `summary.json` and MCP `structuredContent`.
+`report.md` also includes a `Manual Live Handoff` section.
+
+Example:
+
+```powershell
+python .\fable_audit.py `
+  --preset diff `
+  --goal "Audit this PR" `
+  --model fable `
+  --preflight `
+  --emit-json-summary
+
+# Then run the printed command, for example:
+& '.ai\audits\20260707-120000-audit-this-pr\send-live.ps1' -Model 'fable' -Budget '0.25'
+```
+
 ## Presets and Depth
 
 Presets decide what kind of context is included:
@@ -234,6 +269,8 @@ Important files:
 - `stats.json`: hashes, token estimates, model telemetry, and terminal reason.
 - `preflight.json`: issues and warnings before live send.
 - `run.json`: raw Claude/mock metadata.
+- `send-live.ps1`: manual handoff script for running the exact packet outside
+  the current agent sandbox.
 
 The latest local summary is written to:
 

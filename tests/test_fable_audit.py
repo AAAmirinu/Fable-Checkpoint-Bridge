@@ -467,9 +467,14 @@ class FableAuditTests(unittest.TestCase):
             self.assertEqual(run["auditor_json"]["verdict"], "needs_more_evidence")
             self.assertTrue((run_files[0].parent / "send-live.ps1").is_file())
             report = (run_files[0].parent / "report.md").read_text(encoding="utf-8")
+            summary = json.loads((run_files[0].parent / "summary.json").read_text(encoding="utf-8"))
             self.assertIn("Fallback status", report)
             self.assertIn("Prompt SHA-256", report)
             self.assertIn("Fable Output", report)
+            self.assertIn("Manual Live Handoff", report)
+            self.assertTrue(summary["manual_handoff_supported"])
+            self.assertTrue(summary["send_live_script"].endswith("send-live.ps1"))
+            self.assertIn("send-live.ps1", summary["send_live_command"])
 
     def test_checkpoint_mock_writes_autonomy_decision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -872,6 +877,19 @@ class FableAuditTests(unittest.TestCase):
             "model_telemetry": {"fallback_status": "none"},
         }
         self.assertEqual(fable_audit.detect_terminal_reason(run_result, args, {"ok": True}), "completed")
+
+    def test_terminal_reason_marks_sandbox_approval_rejection_as_external_review_blocked(self) -> None:
+        args = fable_audit.parse_args(["--goal", "sandbox blocked", "--no-git", "--hide-cwd"])
+        run_result = {
+            "returncode": 1,
+            "timed_out": False,
+            "stderr_excerpt": "sandbox escalation approval rejected for external send",
+            "claude_json": {},
+        }
+        self.assertEqual(
+            fable_audit.detect_terminal_reason(run_result, args, {"ok": True}),
+            "external_review_blocked",
+        )
 
     def test_history_index_and_summary_reports_fallback_counts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

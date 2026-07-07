@@ -435,11 +435,19 @@ function runAudit(args, timeoutMs, cwd) {
         "stderr:",
         stderr || "(empty)",
       ].join("\n");
-      const isApprovalNeeded = summary && summary.terminal_reason === "needs_project_approval";
+      const nonFatalReasons = new Set([
+        "needs_project_approval",
+        "external_send_not_allowed",
+        "budget_reserve_insufficient",
+        "duplicate_packet",
+        "call_cap_exceeded",
+        "external_review_blocked",
+      ]);
+      const isNonFatalStop = summary && nonFatalReasons.has(summary.terminal_reason);
       resolve({
         content: [{ type: "text", text }],
         structuredContent: summary || {},
-        isError: code !== 0 && !isApprovalNeeded,
+        isError: code !== 0 && !isNonFatalStop,
       });
     });
   });
