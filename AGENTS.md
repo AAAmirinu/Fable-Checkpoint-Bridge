@@ -1,0 +1,72 @@
+# Agent Operating Guide
+
+This repository is a bridge for sparse high-cost auditor checkpoints. Keep the
+primary coding agent in control of local work, tests, user dialogue, and final
+synthesis.
+
+## Model Roles
+
+- Use Fable as the direction and planning auditor. It is best suited for project
+  strategy, scope, product intent, risk ordering, autonomy pivots, and deciding
+  whether the primary agent should continue, pivot, stop, ask the user, or spend
+  more budget.
+- Prepare for future implementation/math specialists such as `gpt-5.6-sol`.
+  Treat them as peers for algorithms, proofs, numerical reasoning, debugging,
+  performance tradeoffs, implementation feasibility, and test sufficiency.
+- Do not present `gpt-5.6-sol` or any future non-Claude backend as live-supported
+  until the CLI/MCP transport, model alias mapping, telemetry parsing, tests, and
+  documentation are actually implemented.
+- Codex or another local primary agent remains responsible for reading the repo,
+  editing files, running tests, reconciling auditor advice, and explaining the
+  outcome to the user.
+
+## Council Checkpoints
+
+Use the smallest useful council:
+
+1. Let the primary agent work locally first.
+2. Ask Fable when the uncertainty is about direction, priorities, risks, or a
+   large-goal autonomy decision.
+3. Ask an implementation/math specialist when the uncertainty is about
+   correctness, algorithms, numerical behavior, performance, or test strategy.
+4. Ask both only at expensive gates such as release decisions, research pivots,
+   repeated failures, or high-cost wrong-turn risks.
+
+When one frontier model requests another frontier model's opinion, do not pass a
+large transcript. Build a fresh packet with one decision question, the requesting
+model's provisional conclusion, 2-4 options, compact evidence anchors, explicit
+uncertainty, and budget constraints.
+
+## Packet Discipline
+
+- Prefer structured evidence over prose summaries when it is available: diff
+  stats, short diffs, failing test tails, invariants, formulas, benchmark
+  constraints, and file-level one-line summaries.
+- For Fable, emphasize goals, constraints, alternatives, user intent, roadmap
+  consequences, and failure modes.
+- For implementation/math specialists, emphasize code paths, algorithms,
+  formulas, edge cases, tests, traces, performance data, and unresolved defects.
+- Keep fixed prompt text stable and place volatile evidence at the end of the
+  packet so repeated checkpoint calls remain comparable.
+- Avoid repeated live calls with the same packet hash unless there is a clear
+  reason to spend more budget.
+
+## Trust And Safety
+
+Claude Code/Fable is the intended trusted audit route for this project, but
+concrete credentials remain excluded. Continue redacting or blocking API keys,
+passwords, bearer tokens, private keys, and similar authentication material.
+
+Do not send local source, private logs, or generated audit packets to unrelated
+routes such as web search, social-media research agents, or generic external
+tools without explicit user approval.
+
+Generated `.ai/audits` artifacts can contain project context. Do not commit or
+publish them unless they have been reviewed and intentionally sanitized.
+
+## Documentation Changes
+
+When updating docs for future models, separate current support from planned
+interfaces. It is fine to document intended aliases and workflows, but label them
+as future adapter targets until they work end to end in CLI, MCP, tests, and
+reports.

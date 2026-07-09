@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fable-auditor-bridge"
 version = "0.1.0"
-description = "A Claude Code/Fable audit bridge for sparse high-cost review checkpoints."
+description = "A frontier-model audit bridge for sparse high-cost review checkpoints."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 authors = [
   { name = "Fable Auditor Bridge contributors" }
 ]
-keywords = ["claude-code", "mcp", "audit", "agent", "codex", "fable"]
+keywords = ["claude-code", "mcp", "audit", "agent", "codex", "fable", "model-council"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",

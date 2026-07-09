@@ -1,7 +1,8 @@
 # Fable Auditor Bridge
 
 Fable Auditor Bridge lets a primary coding agent stay in control while invoking
-Claude Code/Fable as a sparse, high-cost auditor at important checkpoints.
+Claude Code/Fable, and future frontier peers, as sparse high-cost auditors at
+important checkpoints.
 
 The intended workflow is:
 
@@ -13,8 +14,9 @@ The intended workflow is:
    callers.
 
 The bridge is designed for design audits, PR-before-merge checks, stuck/pivot
-decisions, and autonomous-work checkpoints. It is not a replacement for local
-tests or human review.
+decisions, autonomous-work checkpoints, and model-council handoffs where one
+frontier model asks another frontier model for a focused second opinion. It is
+not a replacement for local tests or human review.
 
 ## Features
 
@@ -26,6 +28,9 @@ tests or human review.
 - Per-run `report.md`, `summary.json`, `packet.json`, `prompt.md`, `stats.json`,
   `preflight.json`, and `run.json`.
 - Project-local history plus a global index.
+- Role guidance for frontier-model councils: Fable for project direction,
+  planning, and risk; future implementation/math specialists such as
+  `gpt-5.6-sol` for algorithms, code feasibility, tests, and numerical detail.
 - Autonomous checkpoint schema with `autonomy_decision`:
   `continue`, `pivot`, `stop`, `ask_user`, or `escalate_budget`.
 - Per-goal live-call caps, packet-hash dedupe, and output-token budget reserve.
@@ -221,6 +226,76 @@ Checkpoint output keeps normal review status separate from the autonomy decision
 - `autonomy_decision`: `continue`, `pivot`, `stop`, `ask_user`, or
   `escalate_budget`.
 - `grounding`: `anchored`, `self_report_only`, or `insufficient`.
+
+## Model Council Workflow
+
+The current implementation calls Claude Code models, with `fable` as the main
+high-cost auditor alias. The same packet discipline also prepares the project
+for future frontier peers such as `gpt-5.6-sol`. Treat those future aliases as
+adapter targets until a provider and transport are implemented.
+
+Recommended roles:
+
+| Role | Best model | Use when | Packet should emphasize |
+| --- | --- | --- | --- |
+| Primary implementer | Codex or another local coding agent | Normal user dialogue, local file edits, tests, synthesis | Local evidence, commands run, final decision |
+| Direction auditor | Fable | Product/project direction, planning, risk, prioritization, autonomy pivots | Goal, constraints, alternatives, roadmap, user intent, failure modes |
+| Implementation/math auditor | `gpt-5.6-sol` or equivalent future specialist | Algorithms, proofs, numerical reasoning, debugging, performance, test strategy | Diff, invariants, formulas, failing tests, traces, benchmark constraints |
+| Human owner | User/maintainer | Budget, trust boundary, release decision, ambiguous product intent | Plain-language tradeoffs and recommended next action |
+
+Use the cheapest useful council:
+
+1. Start with the primary agent and local tests.
+2. Ask Fable when the next step depends on direction, scope, product intent, or
+   whether to continue/pivot/stop.
+3. Ask an implementation/math specialist when the next step depends on
+   algorithmic correctness, numerical detail, performance risk, or hard-to-debug
+   implementation behavior.
+4. Ask both only at expensive gates: release decisions, research-method pivots,
+   repeatedly failing implementations, or changes where the cost of a wrong
+   decision is high.
+
+When one frontier model asks another frontier model for advice, do not forward a
+large transcript. Build a fresh council packet:
+
+- one decision question,
+- the requesting model's provisional conclusion,
+- 2-4 concrete options,
+- the smallest evidence anchors that can falsify the provisional conclusion,
+- explicit uncertainty or disagreement to resolve,
+- cost and token budget constraints.
+
+Example Fable-first planning checkpoint:
+
+```powershell
+python .\fable_audit.py `
+  --preset checkpoint `
+  --audit-depth deep `
+  --model fable `
+  --goal "Choose the next architecture direction" `
+  --decision-question "Should the project keep the current plan or pivot?" `
+  --decision-option "continue current plan" `
+  --decision-option "pivot to implementation-first validation" `
+  --preferred-option "continue current plan" `
+  --notes "Primary concern: project direction and risk ordering." `
+  --preflight
+```
+
+Example future implementation/math checkpoint:
+
+```powershell
+python .\fable_audit.py `
+  --preset diff `
+  --audit-depth deep `
+  --model gpt-5.6-sol `
+  --goal "Audit algorithmic correctness and test sufficiency" `
+  --notes "Focus on invariants, numerical edge cases, performance, and failing tests." `
+  --preflight
+```
+
+Until `gpt-5.6-sol` or another non-Claude backend is wired in, this second
+example is documentation for the intended interface rather than a guaranteed
+live call path.
 
 ## Cost Controls
 
