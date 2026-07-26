@@ -1,8 +1,9 @@
 # Fable Auditor Bridge
 
 Fable Auditor Bridge lets a primary coding agent stay in control while invoking
-Claude Code/Fable, and future frontier peers, as sparse high-cost auditors at
-important checkpoints.
+configured Claude Code models as sparse checkpoint auditors. The bundled
+configuration now defaults to Claude Opus 5, with Fable 5 available as a
+one-line profile switch.
 
 The intended workflow is:
 
@@ -28,9 +29,11 @@ not a replacement for local tests or human review.
 - Per-run `report.md`, `summary.json`, `packet.json`, `prompt.md`, `stats.json`,
   `preflight.json`, and `run.json`.
 - Project-local history plus a global index.
-- Role guidance for frontier-model councils: Fable for project direction,
-  planning, and risk; future implementation/math specialists such as
-  `gpt-5.6-sol` for algorithms, code feasibility, tests, and numerical detail.
+- Configured auditor profiles: Opus 5 for delivery efficiency and scope control,
+  Fable 5 for project direction and long-horizon decisions.
+- Optional conversation context: full user prompts plus bounded summaries of
+  the primary agent's responses.
+- Manual live execution by default, avoiding repeated sandbox approval failures.
 - Autonomous checkpoint schema with `autonomy_decision`:
   `continue`, `pivot`, `stop`, `ask_user`, or `escalate_budget`.
 - Per-goal live-call caps, packet-hash dedupe, and output-token budget reserve.
@@ -108,6 +111,43 @@ On Linux, install PowerShell Core using the package instructions for your
 distribution. The MCP server defaults to `powershell.exe` on Windows and `pwsh`
 elsewhere. Set `FABLE_AUDITOR_POWERSHELL` if your executable has a custom path.
 
+## Auditor Configuration
+
+The bundled [`auditor-config.json`](auditor-config.json) selects Opus 5 by
+default:
+
+```json
+{
+  "active_profile": "opus5",
+  "live_execution": "manual"
+}
+```
+
+To switch back to Fable, change `active_profile` to `fable`. For a project-only
+choice, create `<project>/.ai/fable-auditor/config.json` with only the values to
+override:
+
+```json
+{
+  "active_profile": "fable"
+}
+```
+
+Precedence is: `--config`, `FABLE_AUDITOR_CONFIG`, project-local config, bundled
+config. `--auditor-profile` and `--model` override the selected profile for one
+run.
+
+The Opus 5 profile uses the official `claude-opus-5` model ID and public API
+rates of `$5/MTok` input and `$25/MTok` output. Fable uses `$10/MTok` input and
+`$50/MTok` output. Opus therefore receives larger context limits at comparable
+budget levels while output remains bounded by the audit schema.
+
+These defaults follow Anthropic's [model overview](https://platform.claude.com/docs/en/about-claude/models/overview),
+[pricing](https://platform.claude.com/docs/en/about-claude/pricing), and
+[Opus 5 prompting guidance](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5).
+Opus 5 requires Claude Code `2.1.219` or later; automatic live preflight blocks
+older or undetectable versions.
+
 ## Basic CLI Usage
 
 Build artifacts without calling Claude Code:
@@ -128,26 +168,25 @@ python .\fable_audit.py `
   --mock
 ```
 
-Live call after reviewing `packet.json` and `prompt.md`:
+Prepare a live call after reviewing `packet.json` and `prompt.md`:
 
 ```powershell
 python .\fable_audit.py `
   --preset diff `
   --goal "Audit the current diff before merge" `
-  --model fable `
-  --allow-external-send `
-  --allow-git-metadata-send `
   --call
 ```
 
-The bridge refuses live calls unless `--allow-external-send` is present or a
-project policy is explicitly required and approved.
+With the bundled configuration this returns
+`terminal_reason=manual_handoff_required` and does not contact Anthropic. Run
+the generated `send-live.ps1` from a trusted local terminal to perform the
+exact hash-checked call. MCP always forces manual mode. Direct CLI execution
+remains available only with `--live-execution auto --allow-external-send`.
 
 ## Manual Live Handoff
 
-Some agent sandboxes or approval reviewers may reject live external calls even
-when the user has explicitly approved the audit. In that case, use the bridge as
-a handoff generator:
+Some agent sandboxes or approval reviewers reject live external calls even when
+the user has approved them. Manual handoff is therefore the default:
 
 1. Run `preflight` or a non-live packet build from the agent.
 2. Review `packet.json` and `prompt.md`.
@@ -170,12 +209,42 @@ Example:
 python .\fable_audit.py `
   --preset diff `
   --goal "Audit this PR" `
-  --model fable `
   --preflight `
   --emit-json-summary
 
 # Then run the printed command, for example:
-& '.ai\audits\20260707-120000-audit-this-pr\send-live.ps1' -Model 'fable' -Budget '0.25'
+& '.ai\audits\20260707-120000-audit-this-pr\send-live.ps1'
+```
+
+The script explicitly uses `--live-execution auto`; running it is the deliberate
+human handoff. The bridge does not disable or bypass a host application's
+security policy.
+
+## Conversation Context
+
+MCP callers can pass `conversationHistory` as user/assistant turns. User prompts
+are retained in full within the configured total cap. Assistant turns use the
+provided `summary`, or a bounded excerpt when no summary is supplied. The
+normalized history is visible in `packet.json` and its counts appear in
+`report.md` and `summary.json`.
+
+CLI callers can provide the same structure using `--conversation-file`:
+
+```json
+{
+  "turns": [
+    {"role": "user", "content": "Implement the requested behavior."},
+    {"role": "assistant", "content": "Long response", "summary": "Inspected the repo and proposed a narrow change."}
+  ]
+}
+```
+
+```powershell
+python .\fable_audit.py `
+  --preset checkpoint `
+  --goal "Check whether the implementation plan is needlessly broad" `
+  --conversation-file .\.ai\fable-auditor\conversation.json `
+  --call
 ```
 
 ## Presets and Depth
@@ -229,16 +298,18 @@ Checkpoint output keeps normal review status separate from the autonomy decision
 
 ## Model Council Workflow
 
-The current implementation calls Claude Code models, with `fable` as the main
-high-cost auditor alias. The same packet discipline also prepares the project
-for future frontier peers such as `gpt-5.6-sol`. Treat those future aliases as
-adapter targets until a provider and transport are implemented.
+The current implementation calls Claude Code models. Opus 5 is the default
+delivery-efficiency auditor; Fable remains the optional direction auditor. The
+same packet discipline also prepares the project for future frontier peers such
+as `gpt-5.6-sol`. Treat those future aliases as adapter targets until a provider
+and transport are implemented.
 
 Recommended roles:
 
 | Role | Best model | Use when | Packet should emphasize |
 | --- | --- | --- | --- |
 | Primary implementer | Codex or another local coding agent | Normal user dialogue, local file edits, tests, synthesis | Local evidence, commands run, final decision |
+| Delivery-efficiency auditor | Opus 5 | Decide whether a proposed implementation is necessary, sufficient, and proportionate | User goal, conversation, current plan, diff, must-have constraints, deferrable work |
 | Direction auditor | Fable | Product/project direction, planning, risk, prioritization, autonomy pivots | Goal, constraints, alternatives, roadmap, user intent, failure modes |
 | Implementation/math auditor | `gpt-5.6-sol` or equivalent future specialist | Algorithms, proofs, numerical reasoning, debugging, performance, test strategy | Diff, invariants, formulas, failing tests, traces, benchmark constraints |
 | Human owner | User/maintainer | Budget, trust boundary, release decision, ambiguous product intent | Plain-language tradeoffs and recommended next action |
@@ -246,12 +317,14 @@ Recommended roles:
 Use the cheapest useful council:
 
 1. Start with the primary agent and local tests.
-2. Ask Fable when the next step depends on direction, scope, product intent, or
-   whether to continue/pivot/stop.
-3. Ask an implementation/math specialist when the next step depends on
+2. Ask Opus 5 when the main risk is over-engineering, excess scope, redundant
+   verification, or a solution that is disproportionate to the user's goal.
+3. Ask Fable when the next step depends on project direction, product intent,
+   or a long-horizon continue/pivot/stop decision.
+4. Ask an implementation/math specialist when the next step depends on
    algorithmic correctness, numerical detail, performance risk, or hard-to-debug
    implementation behavior.
-4. Ask both only at expensive gates: release decisions, research-method pivots,
+5. Ask multiple frontier models only at expensive gates: release decisions, research-method pivots,
    repeatedly failing implementations, or changes where the cost of a wrong
    decision is high.
 

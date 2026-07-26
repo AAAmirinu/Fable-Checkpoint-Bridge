@@ -1,6 +1,6 @@
 {
   "name": "fable-auditor-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server and CLI bridge for sparse frontier-model audit checkpoints.",
   "license": "MIT",
   "type": "commonjs",
@@ -11,6 +11,7 @@
     "mcp-server.js",
     "fable_audit.py",
     "fable_audit.ps1",
+    "auditor-config.json",
     "README.md",
     "AGENTS.md",
     "LICENSE",

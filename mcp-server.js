@@ -2,6 +2,7 @@
 "use strict";
 
 const { spawn } = require("child_process");
+const fs = require("fs/promises");
 const path = require("path");
 
 const DEFAULT_CWD = process.env.FABLE_AUDITOR_DEFAULT_CWD || process.cwd();
@@ -66,7 +67,7 @@ async function route(message) {
       return {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "fable-auditor", version: "0.1.0" },
+        serverInfo: { name: "fable-auditor", version: "0.2.0" },
       };
     case "tools/list":
       return { tools: toolDefinitions() };
@@ -91,8 +92,15 @@ function toolDefinitions() {
       },
       model: {
         type: "string",
-        default: "fable",
-        description: "Claude Code model alias or full model name.",
+        description: "Claude Code model alias or full model name. Overrides the configured auditor profile.",
+      },
+      auditorProfile: {
+        type: "string",
+        description: "Profile from auditor-config.json, normally opus5 or fable.",
+      },
+      configFile: {
+        type: "string",
+        description: "Optional auditor config path. Project-local config is discovered automatically.",
       },
       mode: {
         type: "string",
@@ -101,6 +109,25 @@ function toolDefinitions() {
         description: "preflight spends no tokens; mock parses locally; call sends the packet to Claude Code.",
       },
       notes: { type: "string", description: "Extra compact context for the auditor." },
+      conversationHistory: {
+        type: "array",
+        maxItems: 50,
+        items: {
+          type: "object",
+          required: ["role", "content"],
+          properties: {
+            role: { type: "string", enum: ["user", "assistant"] },
+            content: { type: "string", maxLength: 100000 },
+            summary: { type: "string", maxLength: 10000, description: "Preferred compact form for assistant turns." },
+            timestamp: { type: "string" },
+          },
+        },
+        description: "Recent Codex conversation. User prompts are retained; assistant turns are summarized/capped.",
+      },
+      conversationFile: {
+        type: "string",
+        description: "Existing JSON conversation file, resolved from cwd when relative.",
+      },
       tag: { type: "string", description: "Optional artifact directory tag." },
       auditKind: {
         type: "string",
@@ -234,7 +261,7 @@ function toolDefinitions() {
     {
       name: "fable_audit_run",
       description:
-        "Build a compact Fable/Claude Code audit packet, optionally call Claude Code, and write packet/report artifacts.",
+        "Build a configured Claude auditor packet, optionally call Claude Code, and write packet/report artifacts.",
       inputSchema: runInputSchema,
     },
     {
@@ -281,7 +308,26 @@ async function callTool(params) {
     return runAudit(["--summarize-history"], args.timeoutMs || 60000, cwd);
   }
   if (name === "fable_audit_run") {
-    return runAudit([...buildRunArgs(args), "--emit-json-summary"], args.timeoutMs || 180000, cwd);
+    let tempDir = null;
+    try {
+      if (Array.isArray(args.conversationHistory)) {
+        const serializedConversation = JSON.stringify({ turns: args.conversationHistory });
+        if (Buffer.byteLength(serializedConversation, "utf8") > 512 * 1024) {
+          throw new Error("conversationHistory exceeds the 512 KiB MCP limit");
+        }
+        const tempRoot = path.join(cwd, ".ai", "fable-auditor", ".tmp");
+        await fs.mkdir(tempRoot, { recursive: true });
+        tempDir = await fs.mkdtemp(path.join(tempRoot, "request-"));
+        const conversationPath = path.join(tempDir, "conversation.json");
+        await fs.writeFile(conversationPath, serializedConversation, { encoding: "utf8", mode: 0o600 });
+        args.conversationFile = conversationPath;
+      }
+      return await runAudit([...buildRunArgs(args), "--emit-json-summary"], args.timeoutMs || 180000, cwd);
+    } finally {
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
   }
   throw new Error(`Unknown tool: ${name}`);
 }
@@ -292,9 +338,21 @@ function buildRunArgs(input) {
     input.preset || "minimal",
     "--goal",
     String(input.goal || ""),
-    "--model",
-    input.model || "fable",
+    "--live-execution",
+    "manual",
   ];
+  if (input.configFile) {
+    args.push("--config", String(input.configFile));
+  }
+  if (input.auditorProfile) {
+    args.push("--auditor-profile", String(input.auditorProfile));
+  }
+  if (input.model) {
+    args.push("--model", String(input.model));
+  }
+  if (input.conversationFile) {
+    args.push("--conversation-file", String(input.conversationFile));
+  }
   if (input.notes) {
     args.push("--notes", String(input.notes));
   }
@@ -442,6 +500,7 @@ function runAudit(args, timeoutMs, cwd) {
         "duplicate_packet",
         "call_cap_exceeded",
         "external_review_blocked",
+        "manual_handoff_required",
       ]);
       const isNonFatalStop = summary && nonFatalReasons.has(summary.terminal_reason);
       resolve({
