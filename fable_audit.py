@@ -135,7 +135,7 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_diff_chars": 90_000,
         "max_file_chars": 28_000,
         "max_live_prompt_tokens": 60_000,
-        "max_budget_usd": "1.50",
+        "max_budget_usd": "3.00",
         "output_profile": "standard",
         "timeout_sec": 600,
     },
@@ -393,6 +393,7 @@ def build_packet(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
         max(2_000, int(args.max_input_chars * 0.45)),
     )
     profile = getattr(args, "auditor_profile_settings", {})
+    input_rate, output_rate = model_pricing(args)
     packet: dict[str, Any] = {
         "packet_version": 1,
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -421,6 +422,19 @@ def build_packet(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
             "max_live_prompt_tokens": args.max_live_prompt_tokens,
             "max_budget_usd": args.max_budget_usd,
             "reserved_output_tokens": args.reserved_output_tokens,
+        },
+        "execution_policy": {
+            "budget_estimator_version": 2,
+            "recommended_budget_floor_usd": depth_budget_floor(args),
+            "expected_output_tokens": EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500),
+            "input_usd_per_mtok": input_rate,
+            "output_usd_per_mtok": output_rate,
+            "approval_mode": args.approval_mode,
+            "timeout_sec": args.timeout_sec,
+            "max_live_calls_per_goal": args.max_live_calls_per_goal,
+            "max_live_cost_per_goal_usd": args.max_live_cost_per_goal_usd,
+            "allow_repeat_packet": args.allow_repeat_packet,
+            "allow_budget_risk": args.allow_budget_risk,
         },
         "review_policy": {
             "do_not_modify_files": True,
@@ -986,6 +1000,14 @@ def recommended_budget_for_depth(audit_depth: str) -> float:
 
 
 def model_pricing(args: argparse.Namespace) -> tuple[float, float]:
+    restored = getattr(args, "restored_model_pricing", None)
+    if (
+        isinstance(restored, tuple)
+        and len(restored) == 2
+        and parse_usd(restored[0]) > 0
+        and parse_usd(restored[1]) > 0
+    ):
+        return parse_usd(restored[0]), parse_usd(restored[1])
     model = str(getattr(args, "model", "")).lower()
     if "fable" in model:
         return 10.0, 50.0
@@ -1007,18 +1029,29 @@ def default_reserved_output_tokens(audit_depth: str, output_profile: str) -> int
     return expected
 
 
+def depth_budget_floor(args: argparse.Namespace) -> float:
+    restored = parse_usd(getattr(args, "restored_budget_floor_usd", 0))
+    if restored > 0:
+        return restored
+    profile_depths = getattr(args, "profile_depth_defaults", {})
+    profile_depth = profile_depths.get(args.audit_depth) if isinstance(profile_depths, dict) else None
+    profile_budget = parse_usd(profile_depth.get("max_budget_usd")) if isinstance(profile_depth, dict) else 0.0
+    if profile_budget > 0:
+        return profile_budget
+    return recommended_budget_for_depth(args.audit_depth)
+
+
 def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     prompt_tokens = int(stats.get("estimated_prompt_tokens") or 0)
-    expected_output_tokens = EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500)
+    expected_output_tokens = int(
+        getattr(args, "restored_expected_output_tokens", None)
+        or EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500)
+    )
     reserved_output_tokens = int(
         getattr(args, "reserved_output_tokens", None)
         or default_reserved_output_tokens(args.audit_depth, getattr(args, "output_profile", "compact"))
     )
-    profile_depths = getattr(args, "profile_depth_defaults", {})
-    profile_depth = profile_depths.get(args.audit_depth) if isinstance(profile_depths, dict) else None
-    depth_budget = parse_usd(profile_depth.get("max_budget_usd")) if isinstance(profile_depth, dict) else 0.0
-    if depth_budget <= 0:
-        depth_budget = recommended_budget_for_depth(args.audit_depth)
+    depth_budget = depth_budget_floor(args)
     input_rate, output_rate = model_pricing(args)
     raw_minimum = (prompt_tokens * input_rate + reserved_output_tokens * output_rate) / 1_000_000
     raw_expected = (prompt_tokens * input_rate + expected_output_tokens * output_rate) / 1_000_000
@@ -1038,6 +1071,7 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
     else:
         budget_status = "ok"
     return {
+        "budget_estimator_version": 2,
         "estimated_min_budget_usd": round(minimum, 3),
         "recommended_budget_usd": round(recommended, 3),
         "expected_output_tokens": expected_output_tokens,
@@ -1057,7 +1091,9 @@ def budget_reserve_insufficient(stats: dict[str, Any], args: argparse.Namespace)
     if getattr(args, "allow_budget_risk", False):
         return False
     estimate = stats.get("budget_estimate") or {}
-    return estimate.get("budget_status") == "insufficient"
+    if estimate.get("budget_status") == "insufficient":
+        return True
+    return args.audit_depth in {"deep", "max"} and estimate.get("budget_status") == "below_recommended"
 
 
 def expected_primary_model(model: str) -> str:
@@ -1668,6 +1704,9 @@ def live_history_gate(cwd: Path, packet: dict[str, Any], stats: dict[str, Any], 
         if str(row.get("goal_id") or safe_slug(str(row.get("goal") or "audit"))) == goal_id and is_live_history_row(row)
     ]
     total_cost = sum(parse_usd(row.get("total_cost_usd")) for row in goal_rows)
+    requested_budget = parse_usd(getattr(args, "max_budget_usd", 0))
+    remaining_cost_budget = max(0.0, max_cost - total_cost) if max_cost > 0 else 0.0
+    projected_max_cost = total_cost + requested_budget
     duplicate: dict[str, Any] | None = None
     if not getattr(args, "allow_repeat_packet", False) and packet_hash:
         for row in goal_rows:
@@ -1692,6 +1731,12 @@ def live_history_gate(cwd: Path, packet: dict[str, Any], stats: dict[str, Any], 
         issues.append(
             f"Live cost cap reached for goal_id={goal_id}: {format_usd(total_cost)} spent, max {format_usd(max_cost)}."
         )
+    elif max_cost > 0 and requested_budget > remaining_cost_budget + 1e-9:
+        terminal_reason = terminal_reason or "call_cap_exceeded"
+        issues.append(
+            f"Requested live budget would exceed the goal cost cap for goal_id={goal_id}: "
+            f"{format_usd(total_cost)} spent + {format_usd(requested_budget)} requested > {format_usd(max_cost)} max."
+        )
     if goal_rows:
         warnings.append(
             f"History for goal_id={goal_id}: {len(goal_rows)} prior live attempt(s), {format_usd(total_cost)} spent."
@@ -1702,6 +1747,9 @@ def live_history_gate(cwd: Path, packet: dict[str, Any], stats: dict[str, Any], 
         "goal_id": goal_id,
         "live_calls_for_goal": len(goal_rows),
         "live_cost_for_goal_usd": round(total_cost, 6),
+        "requested_budget_usd": round(requested_budget, 6),
+        "remaining_cost_budget_usd": round(remaining_cost_budget, 6) if max_cost > 0 else None,
+        "projected_max_cost_usd": round(projected_max_cost, 6),
         "max_live_calls_per_goal": max_calls,
         "max_live_cost_per_goal_usd": max_cost,
         "duplicate_packet": bool(duplicate),
@@ -1998,6 +2046,11 @@ def summarize_history(cwd: Path) -> str:
         if isinstance(parsed, dict):
             rows.append(parsed)
 
+    unique_run_keys = {
+        str(row.get("run_dir") or row.get("report_path") or f"entry-{index}")
+        for index, row in enumerate(rows)
+    }
+    live_rows = [row for row in rows if is_live_history_row(row)]
     fable_rows = [
         row
         for row in rows
@@ -2033,7 +2086,9 @@ def summarize_history(cwd: Path) -> str:
     lines = [
         "# Frontier Audit History",
         "",
-        f"- Total recorded live runs: {len(rows)}",
+        f"- Recorded entries: {len(rows)}",
+        f"- Unique run directories: {len(unique_run_keys)}",
+        f"- Live attempts: {len(live_rows)}",
         f"- Opus 5 requested runs: {len(opus_rows)}",
         f"- Average Opus 5 run cost: {format_usd(avg_opus_cost)}",
         f"- Fable requested runs: {len(fable_rows)}",
@@ -2055,6 +2110,43 @@ def summarize_history(cwd: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def history_summary_result(cwd: Path) -> dict[str, Any]:
+    index_path = cwd / ".ai" / "audits" / "index.jsonl"
+    rows = read_jsonl(index_path)
+    unique_run_keys = {
+        str(row.get("run_dir") or row.get("report_path") or f"entry-{index}")
+        for index, row in enumerate(rows)
+    }
+    live_rows = [row for row in rows if is_live_history_row(row)]
+    fable_rows = [
+        row
+        for row in rows
+        if row.get("expected_primary_model") == "claude-fable-5"
+        or "fable" in str(row.get("requested_model", "")).lower()
+    ]
+    opus_rows = [
+        row
+        for row in rows
+        if row.get("expected_primary_model") == "claude-opus-5"
+        or "opus" in str(row.get("requested_model", "")).lower()
+    ]
+    fallback_rows = [row for row in fable_rows if row.get("fallback_status") in {"fallback", "mixed"}]
+    return {
+        "summary_version": 1,
+        "cwd": str(cwd),
+        "history_path": str(index_path),
+        "terminal_reason": "history_summary",
+        "recorded_entries": len(rows),
+        "unique_runs": len(unique_run_keys),
+        "live_attempts": len(live_rows),
+        "recorded_runs": len(rows),
+        "fable_requested_runs": len(fable_rows),
+        "opus5_requested_runs": len(opus_rows),
+        "fable_fallback_or_mixed_runs": len(fallback_rows),
+        "markdown": summarize_history(cwd),
+    }
+
+
 def write_send_script(
     run_dir: Path,
     cwd: Path,
@@ -2067,6 +2159,16 @@ def write_send_script(
     model: str = "claude-opus-5",
     budget: str = "0.12",
     timeout_sec: int = 120,
+    reserved_output_tokens: int | None = None,
+    max_live_calls_per_goal: int = 3,
+    max_live_cost_per_goal_usd: str = "6.00",
+    allow_repeat_packet: bool = False,
+    allow_budget_risk: bool = False,
+    decision_question: str = "",
+    decision_options: list[str] | None = None,
+    preferred_option: str = "",
+    checkpoint_state: str = "",
+    evidence_anchors: list[str] | None = None,
 ) -> None:
     resolved_run_dir = run_dir.resolve()
     resolved_cwd = cwd.resolve()
@@ -2085,6 +2187,38 @@ def write_send_script(
     approval = approval_mode.replace("'", "''")
     default_model = model.replace("'", "''")
     default_budget = str(budget).replace("'", "''")
+    common_args = [
+        "  '--from-run-dir', $RunDir,",
+        "  '--model', $Model,",
+        "  '--output-profile', $OutputProfile,",
+        "  '--audit-kind', $AuditKind,",
+        "  '--audit-depth', $AuditDepth,",
+        "  '--context-profile', $ContextProfile,",
+        "  '--approval-mode', $ApprovalMode,",
+        "  '--live-execution', 'auto',",
+        "  '--max-budget-usd', $Budget,",
+        f"  '--timeout-sec', '{int(timeout_sec)}',",
+        "  '--max-live-prompt-tokens', $MaxLivePromptTokens,",
+        f"  '--max-live-calls-per-goal', {shell_quote_single(max_live_calls_per_goal)},",
+        f"  '--max-live-cost-per-goal-usd', {shell_quote_single(max_live_cost_per_goal_usd)},",
+    ]
+    if reserved_output_tokens is not None:
+        common_args.append(f"  '--reserved-output-tokens', {shell_quote_single(reserved_output_tokens)},")
+    if decision_question:
+        common_args.append(f"  '--decision-question', {shell_quote_single(decision_question)},")
+    for option in decision_options or []:
+        common_args.append(f"  '--decision-option', {shell_quote_single(option)},")
+    if preferred_option:
+        common_args.append(f"  '--preferred-option', {shell_quote_single(preferred_option)},")
+    if checkpoint_state:
+        common_args.append(f"  '--checkpoint-state', {shell_quote_single(checkpoint_state)},")
+    for anchor in evidence_anchors or []:
+        common_args.append(f"  '--evidence-anchor', {shell_quote_single(anchor)},")
+    if allow_repeat_packet:
+        common_args.append("  '--allow-repeat-packet',")
+    if allow_budget_risk:
+        common_args.append("  '--allow-budget-risk',")
+    common_args.extend(["  '--allow-external-send',", "  '--call'"])
     script = "\n".join(
         [
             f'param([string] $Model = "{default_model}", [string] $Budget = "{default_budget}", [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens})',
@@ -2093,25 +2227,15 @@ def write_send_script(
             f"$BridgePs1 = '{bridge_ps1}'",
             f"$BridgePy = '{bridge_py}'",
             f"$RunDir = '{run_dir_arg}'",
+            "$ExitCode = 0",
             "$CommonArgs = @(",
-            "  '--from-run-dir', $RunDir,",
-            "  '--model', $Model,",
-            "  '--output-profile', $OutputProfile,",
-            "  '--audit-kind', $AuditKind,",
-            "  '--audit-depth', $AuditDepth,",
-            "  '--context-profile', $ContextProfile,",
-            "  '--approval-mode', $ApprovalMode,",
-            "  '--live-execution', 'auto',",
-            "  '--max-budget-usd', $Budget,",
-            f"  '--timeout-sec', '{int(timeout_sec)}',",
-            "  '--max-live-prompt-tokens', $MaxLivePromptTokens,",
-            "  '--allow-external-send',",
-            "  '--call'",
+            *common_args,
             ")",
             "Push-Location $ProjectRoot",
             "try {",
             "  if (Test-Path -LiteralPath $BridgePs1) {",
             "    & $BridgePs1 @CommonArgs",
+            "    $ExitCode = $LASTEXITCODE",
             "  } else {",
             "    $Python = $env:FABLE_AUDITOR_PYTHON",
             "    if (-not $Python) {",
@@ -2122,14 +2246,16 @@ def write_send_script(
             "      $Python = $PythonCommand.Source",
             "    }",
             "    & $Python $BridgePy @CommonArgs",
+            "    $ExitCode = $LASTEXITCODE",
             "  }",
             "} finally {",
             "  Pop-Location",
             "}",
+            "exit $ExitCode",
             "",
         ]
     )
-    (run_dir / "send-live.ps1").write_text(script, encoding="utf-8")
+    (run_dir / "send-live.ps1").write_text(script, encoding="utf-8-sig")
 
 
 def terminate_tree(proc: subprocess.Popen[str]) -> None:
@@ -2361,7 +2487,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--reserved-output-tokens", type=int, help="Output-token reserve used for Fable budget fit checks.")
     parser.add_argument("--allow-budget-risk", action="store_true", help="Allow live calls even when budget is below the reserved-output minimum.")
     parser.add_argument("--max-live-calls-per-goal", type=int, default=3, help="Per-goal live call cap. Set 0 to disable.")
-    parser.add_argument("--max-live-cost-per-goal-usd", default="2.00", help="Per-goal cumulative live cost cap. Set 0 to disable.")
+    parser.add_argument("--max-live-cost-per-goal-usd", default="6.00", help="Per-goal cumulative live cost cap. Set 0 to disable.")
     parser.add_argument("--allow-repeat-packet", action="store_true", help="Allow resending the same packet_sha256 for the same goal_id.")
     parser.add_argument(
         "--max-live-prompt-tokens",
@@ -2446,6 +2572,98 @@ def resolve_run_dir(cwd: Path, raw_path: str) -> Path:
     return run_dir
 
 
+def restore_args_from_run(
+    args: argparse.Namespace,
+    packet: dict[str, Any],
+    existing_stats: dict[str, Any] | None,
+    argv: list[str],
+) -> None:
+    profile_name = str(packet.get("auditor_profile") or "")
+    profiles = args.auditor_config.get("profiles") if isinstance(args.auditor_config.get("profiles"), dict) else {}
+    profile = profiles.get(profile_name)
+    if profile_name and isinstance(profile, dict) and not flag_present(argv, "--auditor-profile"):
+        args.auditor_profile = profile_name
+        args.auditor_profile_settings = profile
+        args.profile_depth_defaults = profile.get("depth_overrides") if isinstance(profile.get("depth_overrides"), dict) else {}
+
+    scalar_settings = (
+        ("--model", "model", packet.get("requested_model")),
+        ("--audit-kind", "audit_kind", packet.get("audit_kind")),
+        ("--audit-depth", "audit_depth", packet.get("audit_depth")),
+        ("--context-profile", "context_profile", packet.get("context_profile")),
+        ("--output-profile", "output_profile", packet.get("output_profile")),
+    )
+    for flag, attribute, value in scalar_settings:
+        if value not in (None, "") and not flag_present(argv, flag):
+            setattr(args, attribute, value)
+
+    if packet.get("goal") and not args.goal:
+        args.goal = str(packet.get("goal"))
+    if packet.get("goal_id") and not flag_present(argv, "--goal-id"):
+        args.goal_id = str(packet.get("goal_id"))
+
+    limits = packet.get("limits") if isinstance(packet.get("limits"), dict) else {}
+    limit_settings = (
+        ("--max-input-chars", "max_input_chars", limits.get("max_input_chars")),
+        ("--max-diff-chars", "max_diff_chars", limits.get("max_diff_chars")),
+        ("--max-file-chars", "max_file_chars", limits.get("max_file_chars")),
+        ("--max-live-prompt-tokens", "max_live_prompt_tokens", limits.get("max_live_prompt_tokens")),
+        ("--max-budget-usd", "max_budget_usd", limits.get("max_budget_usd")),
+        ("--reserved-output-tokens", "reserved_output_tokens", limits.get("reserved_output_tokens")),
+    )
+    for flag, attribute, value in limit_settings:
+        if value not in (None, "") and not flag_present(argv, flag):
+            setattr(args, attribute, value)
+
+    execution = packet.get("execution_policy") if isinstance(packet.get("execution_policy"), dict) else {}
+    restored_input_rate = parse_usd(execution.get("input_usd_per_mtok"))
+    restored_output_rate = parse_usd(execution.get("output_usd_per_mtok"))
+    if restored_input_rate > 0 and restored_output_rate > 0:
+        args.restored_model_pricing = (restored_input_rate, restored_output_rate)
+    if parse_usd(execution.get("expected_output_tokens")) > 0:
+        args.restored_expected_output_tokens = int(execution["expected_output_tokens"])
+    if parse_usd(execution.get("recommended_budget_floor_usd")) > 0:
+        args.restored_budget_floor_usd = parse_usd(execution["recommended_budget_floor_usd"])
+    old_history_gate = (existing_stats or {}).get("history_gate")
+    if not isinstance(old_history_gate, dict):
+        old_history_gate = {}
+    execution_settings = (
+        ("--approval-mode", "approval_mode", execution.get("approval_mode")),
+        ("--timeout-sec", "timeout_sec", execution.get("timeout_sec")),
+        (
+            "--max-live-calls-per-goal",
+            "max_live_calls_per_goal",
+            execution.get("max_live_calls_per_goal", old_history_gate.get("max_live_calls_per_goal")),
+        ),
+        (
+            "--max-live-cost-per-goal-usd",
+            "max_live_cost_per_goal_usd",
+            execution.get("max_live_cost_per_goal_usd", old_history_gate.get("max_live_cost_per_goal_usd")),
+        ),
+    )
+    for flag, attribute, value in execution_settings:
+        if value not in (None, "") and not flag_present(argv, flag):
+            setattr(args, attribute, value)
+    if execution.get("allow_repeat_packet") and not flag_present(argv, "--allow-repeat-packet"):
+        args.allow_repeat_packet = True
+    if execution.get("allow_budget_risk") and not flag_present(argv, "--allow-budget-risk"):
+        args.allow_budget_risk = True
+
+    checkpoint = packet.get("checkpoint") if isinstance(packet.get("checkpoint"), dict) else {}
+    checkpoint_settings = (
+        ("--decision-question", "decision_question", checkpoint.get("decision_question")),
+        ("--preferred-option", "preferred_option", checkpoint.get("codex_preferred_option")),
+        ("--checkpoint-state", "checkpoint_state", checkpoint.get("state")),
+    )
+    for flag, attribute, value in checkpoint_settings:
+        if value not in (None, "") and not flag_present(argv, flag):
+            setattr(args, attribute, value)
+    if checkpoint.get("options") and not flag_present(argv, "--decision-option"):
+        args.decision_option = [str(item) for item in checkpoint.get("options", [])]
+    if checkpoint.get("evidence_anchors") and not flag_present(argv, "--evidence-anchor"):
+        args.evidence_anchor = [str(item) for item in checkpoint.get("evidence_anchors", [])]
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     cwd = Path.cwd().resolve()
@@ -2478,7 +2696,10 @@ def main(argv: list[str]) -> int:
     else:
         project_policy = load_project_policy(cwd)
     if args.summarize_history:
-        print(summarize_history(cwd), end="")
+        result = history_summary_result(cwd)
+        print(result["markdown"], end="")
+        if args.emit_json_summary:
+            emit_json_summary(result)
         return 0
 
     existing_stats: dict[str, Any] | None = None
@@ -2489,10 +2710,7 @@ def main(argv: list[str]) -> int:
         stats_path = run_dir / "stats.json"
         if stats_path.is_file():
             existing_stats = json.loads(stats_path.read_text(encoding="utf-8"))
-        if packet.get("audit_kind") in {"review", "checkpoint"} and args.audit_kind == "review":
-            args.audit_kind = str(packet.get("audit_kind"))
-        if packet.get("goal_id") and not args.goal_id:
-            args.goal_id = str(packet.get("goal_id"))
+        restore_args_from_run(args, packet, existing_stats, argv)
         print(f"Reusing audit packet from: {run_dir}")
     else:
         timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2542,6 +2760,16 @@ def main(argv: list[str]) -> int:
         args.model,
         str(args.max_budget_usd),
         args.timeout_sec,
+        args.reserved_output_tokens,
+        args.max_live_calls_per_goal,
+        str(args.max_live_cost_per_goal_usd),
+        args.allow_repeat_packet,
+        args.allow_budget_risk,
+        args.decision_question or "",
+        list(args.decision_option or []),
+        args.preferred_option or "",
+        args.checkpoint_state or "",
+        list(args.evidence_anchor or []),
     )
     handoff = manual_handoff_info(run_dir, cwd, args)
 

@@ -67,7 +67,7 @@ async function route(message) {
       return {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "fable-auditor", version: "0.2.0" },
+        serverInfo: { name: "fable-auditor", version: "0.2.1" },
       };
     case "tools/list":
       return { tools: toolDefinitions() };
@@ -208,7 +208,7 @@ function toolDefinitions() {
       },
       maxLiveCostPerGoalUsd: {
         type: "string",
-        default: "2.00",
+        default: "6.00",
         description: "Per-goal cumulative live cost cap. 0 disables the cap.",
       },
       allowRepeatPacket: {
@@ -267,7 +267,13 @@ function toolDefinitions() {
     {
       name: "fable_audit_summarize_history",
       description: "Summarize .ai/audits/index.jsonl as Markdown.",
-      inputSchema: { type: "object", properties: {} },
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string", description: "Project cwd whose audit history should be summarized." },
+          timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
+        },
+      },
     },
     {
       name: "fable_audit_approve_project",
@@ -305,7 +311,7 @@ async function callTool(params) {
     return runAudit(["--latest-report", "--emit-json-summary"], args.timeoutMs || 60000, cwd);
   }
   if (name === "fable_audit_summarize_history") {
-    return runAudit(["--summarize-history"], args.timeoutMs || 60000, cwd);
+    return runAudit(["--summarize-history", "--emit-json-summary"], args.timeoutMs || 60000, cwd);
   }
   if (name === "fable_audit_run") {
     let tempDir = null;
@@ -463,6 +469,11 @@ function runAudit(args, timeoutMs, cwd) {
     const child = spawn(command, powerShellArgs, {
       cwd,
       windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONIOENCODING: "utf-8",
+        PYTHONUTF8: "1",
+      },
     });
     let stdout = "";
     let stderr = "";

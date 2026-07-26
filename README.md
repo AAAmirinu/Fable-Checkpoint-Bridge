@@ -218,7 +218,15 @@ python .\fable_audit.py `
 
 The script explicitly uses `--live-execution auto`; running it is the deliberate
 human handoff. The bridge does not disable or bypass a host application's
-security policy.
+security policy. Generated handoff scripts are UTF-8 BOM encoded for Windows
+PowerShell 5 and preserve checkpoint questions/options, output reserve, and
+per-goal call/cost limits from the reviewed packet.
+
+Fable `max` depth defaults to a `$3.00` ceiling. This is intentionally more
+conservative than raw primary-model token pricing because real MAX runs can
+also report auxiliary-model work and structured-output overhead. Always use
+the packet's displayed estimate for the current context; lower the budget
+explicitly only when a partial result is acceptable.
 
 ## Conversation Context
 
@@ -374,7 +382,8 @@ live call path.
 
 Before live calls, the bridge estimates prompt tokens and reserves output tokens
 needed to complete structured JSON. If the maximum budget is below the
-reserved-output minimum, live execution stops with:
+reserved-output minimum, live execution stops. Deep and MAX calls also stop
+when their budget is below the recommended completion budget:
 
 ```text
 terminal_reason=budget_reserve_insufficient
@@ -389,8 +398,12 @@ Override only when partial output is acceptable:
 Per goal, live calls are capped by default:
 
 - maximum 3 live attempts,
-- maximum `$2.00` cumulative cost,
+- maximum `$6.00` cumulative cost,
 - no repeat of the same `packet_sha256`.
+
+The projected call budget must fit inside the remaining goal cap. For example,
+`$4.35` already spent plus a `$3.00` requested ceiling is blocked by a `$6.00`
+goal cap even though the previous spend alone is still below the cap.
 
 Override intentionally with:
 

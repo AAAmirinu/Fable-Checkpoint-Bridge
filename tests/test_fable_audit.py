@@ -325,6 +325,9 @@ class FableAuditTests(unittest.TestCase):
         standard = fable_audit.parse_args(["--goal", "standard", "--audit-depth", "standard"])
         deep = fable_audit.parse_args(["--goal", "deep", "--audit-depth", "deep"])
         max_depth = fable_audit.parse_args(["--goal", "max", "--audit-depth", "max"])
+        fable_max = fable_audit.parse_args(
+            ["--auditor-profile", "fable", "--goal", "fable max", "--audit-depth", "max"]
+        )
         self.assertEqual(quick.output_profile, "compact")
         self.assertEqual(standard.output_profile, "compact")
         self.assertEqual(deep.output_profile, "standard")
@@ -332,6 +335,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertLess(quick.max_live_prompt_tokens, standard.max_live_prompt_tokens)
         self.assertLess(standard.max_live_prompt_tokens, deep.max_live_prompt_tokens)
         self.assertLess(deep.max_live_prompt_tokens, max_depth.max_live_prompt_tokens)
+        self.assertEqual(fable_max.max_budget_usd, "3.00")
 
     def test_context_profile_summary_only_omits_git_and_file_content(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -493,6 +497,67 @@ class FableAuditTests(unittest.TestCase):
             summary = json_summary_from_stdout(completed.stdout)
             self.assertEqual(summary["terminal_reason"], "budget_reserve_insufficient")
             self.assertEqual(summary["budget_estimate"]["budget_status"], "insufficient")
+
+    def test_max_depth_below_recommended_budget_requires_explicit_risk_override(self) -> None:
+        args = fable_audit.parse_args(
+            [
+                "--auditor-profile",
+                "fable",
+                "--goal",
+                "max budget gate",
+                "--audit-depth",
+                "max",
+                "--max-budget-usd",
+                "2.50",
+            ]
+        )
+        stats = {"estimated_prompt_tokens": 42_949}
+        stats["budget_estimate"] = fable_audit.budget_estimate(stats, args)
+        self.assertEqual(stats["budget_estimate"]["budget_status"], "below_recommended")
+        self.assertTrue(fable_audit.budget_reserve_insufficient(stats, args))
+        args.allow_budget_risk = True
+        self.assertFalse(fable_audit.budget_reserve_insufficient(stats, args))
+
+    def test_goal_cost_cap_blocks_projected_budget_even_with_budget_risk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            old_global = fable_audit.GLOBAL_AUDITOR_DIR
+            fable_audit.GLOBAL_AUDITOR_DIR = cwd / "global"
+            try:
+                fable_audit.append_jsonl(
+                    fable_audit.GLOBAL_AUDITOR_DIR / "global-index.jsonl",
+                    {
+                        "cwd": str(cwd),
+                        "run_dir": str(cwd / ".ai" / "audits" / "old"),
+                        "goal": "projected cap",
+                        "goal_id": "projected-cap",
+                        "packet_sha256": "old",
+                        "terminal_reason": "completed",
+                        "total_cost_usd": 4.35,
+                    },
+                )
+                args = fable_audit.parse_args(
+                    [
+                        "--goal",
+                        "projected cap",
+                        "--goal-id",
+                        "projected-cap",
+                        "--max-budget-usd",
+                        "3.00",
+                        "--max-live-cost-per-goal-usd",
+                        "6.00",
+                        "--allow-budget-risk",
+                    ]
+                )
+                packet = {"goal": "projected cap", "goal_id": "projected-cap"}
+                gate = fable_audit.live_history_gate(cwd, packet, {"packet_sha256": "new"}, args)
+            finally:
+                fable_audit.GLOBAL_AUDITOR_DIR = old_global
+        self.assertFalse(gate["ok"])
+        self.assertEqual(gate["terminal_reason"], "call_cap_exceeded")
+        self.assertAlmostEqual(gate["remaining_cost_budget_usd"], 1.65)
+        self.assertAlmostEqual(gate["projected_max_cost_usd"], 7.35)
+        self.assertTrue(any("would exceed" in issue for issue in gate["issues"]))
 
     def test_live_history_gate_detects_duplicate_packet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -832,6 +897,94 @@ class FableAuditTests(unittest.TestCase):
             send_live = (run_dir / "send-live.ps1").read_text(encoding="utf-8")
         self.assertIn("'--timeout-sec', '600'", send_live)
 
+    def test_write_send_script_preserves_checkpoint_policy_and_uses_utf8_bom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_dir = cwd / "run"
+            run_dir.mkdir()
+            fable_audit.write_send_script(
+                run_dir,
+                cwd,
+                audit_kind="checkpoint",
+                audit_depth="max",
+                reserved_output_tokens=8_000,
+                max_live_calls_per_goal=4,
+                max_live_cost_per_goal_usd="6.00",
+                allow_repeat_packet=True,
+                decision_question="Which runtime should be used?",
+                decision_options=["isolated SDPA", "patch shared install", "pivot generator"],
+                preferred_option="isolated SDPA",
+                checkpoint_state="runtime blocked",
+                evidence_anchors=["raw S1 absent"],
+            )
+            script_path = run_dir / "send-live.ps1"
+            raw = script_path.read_bytes()
+            send_live = script_path.read_text(encoding="utf-8-sig")
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertIn("'--reserved-output-tokens', '8000'", send_live)
+        self.assertIn("'--max-live-calls-per-goal', '4'", send_live)
+        self.assertIn("'--max-live-cost-per-goal-usd', '6.00'", send_live)
+        self.assertIn("'--decision-question', 'Which runtime should be used?'", send_live)
+        self.assertEqual(send_live.count("'--decision-option'"), 3)
+        self.assertIn("'--preferred-option', 'isolated SDPA'", send_live)
+        self.assertIn("'--allow-repeat-packet'", send_live)
+
+    def test_restore_args_from_run_recovers_checkpoint_and_budget_policy(self) -> None:
+        argv = ["--from-run-dir", "run"]
+        args = fable_audit.parse_args(argv)
+        packet = {
+            "goal": "runtime decision",
+            "goal_id": "runtime-decision",
+            "auditor_profile": "fable",
+            "requested_model": "claude-fable-5",
+            "audit_kind": "checkpoint",
+            "audit_depth": "max",
+            "context_profile": "full",
+            "output_profile": "standard",
+            "limits": {
+                "max_input_chars": 180_000,
+                "max_diff_chars": 90_000,
+                "max_file_chars": 28_000,
+                "max_live_prompt_tokens": 60_000,
+                "max_budget_usd": "3.00",
+                "reserved_output_tokens": 8_000,
+            },
+            "execution_policy": {
+                "budget_estimator_version": 2,
+                "recommended_budget_floor_usd": 3.0,
+                "expected_output_tokens": 8_000,
+                "input_usd_per_mtok": 10,
+                "output_usd_per_mtok": 50,
+                "approval_mode": "single",
+                "timeout_sec": 600,
+                "max_live_calls_per_goal": 4,
+                "max_live_cost_per_goal_usd": "6.00",
+                "allow_repeat_packet": True,
+                "allow_budget_risk": False,
+            },
+            "checkpoint": {
+                "state": "runtime blocked",
+                "decision_question": "Which runtime should be used?",
+                "options": ["isolated SDPA", "patch shared install", "pivot generator"],
+                "codex_preferred_option": "isolated SDPA",
+                "evidence_anchors": ["raw S1 absent"],
+            },
+        }
+        fable_audit.restore_args_from_run(args, packet, None, argv)
+        self.assertEqual(args.auditor_profile, "fable")
+        self.assertEqual(args.model, "claude-fable-5")
+        self.assertEqual(args.audit_kind, "checkpoint")
+        self.assertEqual(args.audit_depth, "max")
+        self.assertEqual(args.max_budget_usd, "3.00")
+        self.assertEqual(args.reserved_output_tokens, 8_000)
+        self.assertEqual(args.max_live_calls_per_goal, 4)
+        self.assertEqual(args.max_live_cost_per_goal_usd, "6.00")
+        self.assertEqual(args.decision_option, packet["checkpoint"]["options"])
+        self.assertTrue(args.allow_repeat_packet)
+        self.assertEqual(fable_audit.model_pricing(args), (10.0, 50.0))
+        self.assertEqual(args.restored_expected_output_tokens, 8_000)
+        self.assertEqual(fable_audit.depth_budget_floor(args), 3.0)
+
     def test_manual_live_execution_never_invokes_claude(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             completed = subprocess.run(
@@ -1107,6 +1260,156 @@ class FableAuditTests(unittest.TestCase):
         self.assertIn("Fable requested runs: 1", summary)
         self.assertIn("Opus fallback count: 1", summary)
         self.assertIn("Opus fallback rate: 100.0%", summary)
+
+    def test_history_summary_distinguishes_entries_unique_runs_and_live_attempts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            result = fable_audit.history_summary_result(cwd)
+            self.assertEqual(result["recorded_entries"], 0)
+            self.assertEqual(result["unique_runs"], 0)
+            self.assertEqual(result["live_attempts"], 0)
+            self.assertIn("No audit history found", result["markdown"])
+            index_path = cwd / ".ai" / "audits" / "index.jsonl"
+            fable_audit.append_jsonl(
+                index_path,
+                {"run_dir": "same-run", "terminal_reason": "preflight_ok", "total_cost_usd": 0},
+            )
+            fable_audit.append_jsonl(
+                index_path,
+                {"run_dir": "same-run", "terminal_reason": "completed", "total_cost_usd": 0.25},
+            )
+            result = fable_audit.history_summary_result(cwd)
+        self.assertEqual(result["recorded_entries"], 2)
+        self.assertEqual(result["unique_runs"], 1)
+        self.assertEqual(result["live_attempts"], 1)
+
+    def test_mcp_history_summary_returns_structured_content_for_requested_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            fable_audit.append_jsonl(
+                cwd / ".ai" / "audits" / "index.jsonl",
+                {
+                    "run_dir": ".ai/audits/run",
+                    "requested_model": "claude-fable-5",
+                    "expected_primary_model": "claude-fable-5",
+                    "fallback_status": "none",
+                    "total_cost_usd": 0.25,
+                },
+            )
+            request = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "fable_audit_summarize_history",
+                    "arguments": {"cwd": str(cwd)},
+                },
+            }
+            completed = subprocess.run(
+                ["node", str(ROOT / "mcp-server.js")],
+                input=json.dumps(request) + "\n",
+                text=True,
+                encoding="utf-8",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(cwd / "global")}),
+                timeout=120,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            response = json.loads(completed.stdout.splitlines()[-1])
+            structured = response["result"]["structuredContent"]
+        self.assertEqual(structured["terminal_reason"], "history_summary")
+        self.assertEqual(structured["cwd"], str(cwd.resolve()))
+        self.assertEqual(structured["recorded_runs"], 1)
+        self.assertEqual(structured["recorded_entries"], 1)
+        self.assertEqual(structured["unique_runs"], 1)
+        self.assertEqual(structured["live_attempts"], 1)
+        self.assertIn("Fable requested runs: 1", structured["markdown"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell UTF-8 coverage")
+    def test_mcp_preserves_japanese_cwd_in_structured_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp) / "日本語プロジェクト"
+            cwd.mkdir()
+            request = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "fable_audit_run",
+                    "arguments": {
+                        "goal": "日本語 cwd smoke",
+                        "preset": "minimal",
+                        "mode": "preflight",
+                        "cwd": str(cwd),
+                    },
+                },
+            }
+            completed = subprocess.run(
+                ["node", str(ROOT / "mcp-server.js")],
+                input=json.dumps(request, ensure_ascii=False) + "\n",
+                text=True,
+                encoding="utf-8",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(cwd / "global")}),
+                timeout=120,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            response = json.loads(completed.stdout.splitlines()[-1])
+            structured = response["result"]["structuredContent"]
+        self.assertEqual(structured["cwd"], str(cwd.resolve()))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell 5 handoff coverage")
+    def test_generated_handoff_runs_from_japanese_cwd_until_budget_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp) / "日本語プロジェクト"
+            cwd.mkdir()
+            env = test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(cwd / "global")})
+            prepared = subprocess.run(
+                [
+                    *powershell_file_args(SCRIPT_PATH),
+                    "--auditor-profile",
+                    "fable",
+                    "--goal",
+                    "日本語 handoff smoke",
+                    "--audit-depth",
+                    "max",
+                    "--max-budget-usd",
+                    "0.01",
+                    "--no-git",
+                    "--call",
+                    "--emit-json-summary",
+                    "--out-dir",
+                    "audits",
+                    "--tag",
+                    "japanese-handoff",
+                ],
+                cwd=cwd,
+                text=True,
+                encoding="utf-8",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=120,
+            )
+            self.assertEqual(prepared.returncode, 0, prepared.stderr + prepared.stdout)
+            summary = json_summary_from_stdout(prepared.stdout)
+            send_live = Path(summary["send_live_script"])
+            executed = subprocess.run(
+                powershell_file_args(send_live),
+                cwd=cwd,
+                text=True,
+                encoding="utf-8",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=120,
+            )
+        self.assertEqual(executed.returncode, 68, executed.stderr + executed.stdout)
+        self.assertNotIn("Push-Location", executed.stderr)
+        self.assertNotIn("does not exist", executed.stderr.lower())
+        self.assertIn("budget", (executed.stdout + executed.stderr).lower())
 
     def test_mcp_run_uses_cwd_for_relative_include_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -58,7 +58,12 @@
       "model": "claude-fable-5",
       "role": "direction_and_long_horizon_auditor",
       "input_usd_per_mtok": 10,
-      "output_usd_per_mtok": 50
+      "output_usd_per_mtok": 50,
+      "depth_overrides": {
+        "max": {
+          "max_budget_usd": "3.00"
+        }
+      }
     }
   }
 }

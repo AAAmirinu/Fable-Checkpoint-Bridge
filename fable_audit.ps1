@@ -10,6 +10,16 @@ param(
 
 begin {
     $ErrorActionPreference = "Stop"
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $OutputEncoding = $Utf8NoBom
+    try {
+        [Console]::InputEncoding = $Utf8NoBom
+        [Console]::OutputEncoding = $Utf8NoBom
+    } catch {
+        # Some non-interactive hosts do not expose console encoding setters.
+    }
+    $env:PYTHONIOENCODING = "utf-8"
+    $env:PYTHONUTF8 = "1"
     $PipelineLines = New-Object System.Collections.Generic.List[string]
 }
 
