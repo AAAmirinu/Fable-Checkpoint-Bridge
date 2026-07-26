@@ -28,7 +28,24 @@ DEFAULT_MAX_LIVE_PROMPT_TOKENS = 8_000
 DEFAULT_OPUS_FABLE_MIN_BUDGET_USD = 0.08
 TOKEN_CHAR_RATIO = 4
 DEFAULT_CONFIG_FILENAME = "auditor-config.json"
-GLOBAL_AUDITOR_DIR = Path(os.environ.get("FABLE_AUDITOR_GLOBAL_DIR", str(Path.home() / ".ai" / "fable-auditor")))
+FRONTIER_AUDITOR_DIRNAME = "frontier-auditor"
+LEGACY_AUDITOR_DIRNAME = "fable-auditor"
+
+
+def env_with_legacy(primary: str, legacy: str, default: str | None = None) -> str | None:
+    return os.environ.get(primary) or os.environ.get(legacy) or default
+
+
+def default_global_auditor_dir() -> Path:
+    configured = env_with_legacy("FRONTIER_AUDITOR_GLOBAL_DIR", "FABLE_AUDITOR_GLOBAL_DIR")
+    if configured:
+        return Path(configured)
+    current = Path.home() / ".ai" / FRONTIER_AUDITOR_DIRNAME
+    legacy = Path.home() / ".ai" / LEGACY_AUDITOR_DIRNAME
+    return legacy if legacy.exists() and not current.exists() else current
+
+
+GLOBAL_AUDITOR_DIR = default_global_auditor_dir()
 NOISY_UNTRACKED_PREFIXES = (
     ".ai/audits/",
     ".antigravity-reports/",
@@ -218,7 +235,9 @@ NON_LIVE_TERMINAL_REASONS = {
     "mock_completed",
     "external_send_not_allowed",
     "needs_project_approval",
+    "fable_paid_opt_in_required",
     "budget_reserve_insufficient",
+    "budget_below_recommended",
     "duplicate_packet",
     "call_cap_exceeded",
     "manual_handoff_required",
@@ -614,6 +633,11 @@ def preflight_checks(packet: dict[str, Any], prompt: str, args: argparse.Namespa
     budget_usd = parse_usd(args.max_budget_usd)
     estimate = budget_estimate(stats, args)
     stats["budget_estimate"] = estimate
+    if is_fable_model(args.model) and not getattr(args, "allow_paid_fable", False):
+        warnings.append(
+            "Fable is metered. Live execution requires the per-run --allow-paid-fable flag "
+            "or -AllowPaidFable on the generated send-live.ps1 script."
+        )
     if expected_primary_model(args.model) == "claude-opus-5" and (args.call or args.preflight):
         version_status = claude_version_status(args, Path.cwd().resolve())
         stats["claude_version"] = version_status
@@ -728,12 +752,13 @@ def resolve_config_path(cwd: Path, explicit: str | None = None) -> Path | None:
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
-    env_path = os.environ.get("FABLE_AUDITOR_CONFIG")
+    env_path = env_with_legacy("FRONTIER_AUDITOR_CONFIG", "FABLE_AUDITOR_CONFIG")
     if env_path and not explicit:
         candidates.append(Path(env_path))
     candidates.extend(
         [
-            cwd / ".ai" / "fable-auditor" / "config.json",
+            cwd / ".ai" / FRONTIER_AUDITOR_DIRNAME / "config.json",
+            cwd / ".ai" / LEGACY_AUDITOR_DIRNAME / "config.json",
             Path(__file__).resolve().with_name(DEFAULT_CONFIG_FILENAME),
         ]
     )
@@ -764,7 +789,7 @@ def apply_auditor_config(args: argparse.Namespace, argv: list[str], cwd: Path) -
     config, config_path = load_auditor_config(cwd, args.config)
     profiles = config.get("profiles") if isinstance(config.get("profiles"), dict) else {}
     explicit_profile = flag_present(argv, "--auditor-profile")
-    env_model = os.environ.get("FABLE_AUDITOR_MODEL")
+    env_model = env_with_legacy("FRONTIER_AUDITOR_MODEL", "FABLE_AUDITOR_MODEL")
     profile_name = args.auditor_profile or str(config.get("active_profile") or "opus5")
     if env_model and not explicit_profile and not flag_present(argv, "--model"):
         for candidate_name, candidate in profiles.items():
@@ -897,7 +922,9 @@ def cap_conversation_context(context: dict[str, Any], max_chars: int) -> dict[st
 
 
 def project_policy_path(cwd: Path) -> Path:
-    return cwd / ".ai" / "fable-auditor" / "project-policy.json"
+    current = cwd / ".ai" / FRONTIER_AUDITOR_DIRNAME / "project-policy.json"
+    legacy = cwd / ".ai" / LEGACY_AUDITOR_DIRNAME / "project-policy.json"
+    return legacy if legacy.is_file() and not current.is_file() else current
 
 
 def load_project_policy(cwd: Path) -> dict[str, Any] | None:
@@ -1084,16 +1111,44 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
     }
 
 
-def budget_reserve_insufficient(stats: dict[str, Any], args: argparse.Namespace) -> bool:
+def budget_gate_reason(stats: dict[str, Any], args: argparse.Namespace) -> str:
     model_lower = str(args.model).lower()
     if "opus" not in model_lower and "fable" not in model_lower:
-        return False
+        return ""
     if getattr(args, "allow_budget_risk", False):
-        return False
+        return ""
     estimate = stats.get("budget_estimate") or {}
     if estimate.get("budget_status") == "insufficient":
-        return True
-    return args.audit_depth in {"deep", "max"} and estimate.get("budget_status") == "below_recommended"
+        return "budget_reserve_insufficient"
+    if args.audit_depth in {"deep", "max"} and estimate.get("budget_status") == "below_recommended":
+        return "budget_below_recommended"
+    return ""
+
+
+def budget_gate_message(reason: str, stats: dict[str, Any], args: argparse.Namespace) -> str:
+    estimate = stats.get("budget_estimate") or {}
+    if reason == "budget_below_recommended":
+        threshold = estimate.get("recommended_budget_usd", 0)
+        label = f"recommended {args.audit_depth} depth budget"
+    else:
+        threshold = estimate.get("estimated_min_budget_usd", 0)
+        label = "reserved-output minimum"
+    return (
+        f"Max budget {format_usd(args.max_budget_usd)} is below the {label} "
+        f"({format_usd(args.max_budget_usd)} < {format_usd(threshold)})."
+    )
+
+
+def budget_reserve_insufficient(stats: dict[str, Any], args: argparse.Namespace) -> bool:
+    return bool(budget_gate_reason(stats, args))
+
+
+def is_fable_model(model: str) -> bool:
+    return expected_primary_model(model) == "claude-fable-5"
+
+
+def paid_fable_opt_in_required(args: argparse.Namespace) -> bool:
+    return is_fable_model(args.model) and not bool(getattr(args, "allow_paid_fable", False))
 
 
 def expected_primary_model(model: str) -> str:
@@ -1630,6 +1685,8 @@ def build_run_summary(
         "history_gate": stats.get("history_gate", {}),
         "project_policy_path": str(project_policy_path(cwd)),
         "project_policy_approved": bool(policy),
+        "paid_fable_opt_in_required": is_fable_model(args.model),
+        "paid_fable_opt_in_granted": bool(getattr(args, "allow_paid_fable", False)),
     }
     partial_md = run_dir / "partial_output.md"
     partial_json = run_dir / "partial_output.json"
@@ -1861,14 +1918,23 @@ def manual_handoff_info(run_dir: Path, cwd: Path, args: argparse.Namespace) -> d
         f"-Model {shell_quote_single(model)} "
         f"-Budget {shell_quote_single(budget)}"
     )
+    paid_fable = is_fable_model(model)
+    note = (
+        "Run send-live.ps1 from a trusted local terminal or Claude Code session "
+        "when Codex sandbox escalation blocks live calls."
+    )
+    if paid_fable:
+        note += (
+            " Fable is metered: add -AllowPaidFable only when this individual live run "
+            "is intentionally approved. Project live-send approval does not grant this opt-in."
+        )
     return {
         "send_live_script": str(send_live_script),
         "send_live_command": command,
         "manual_handoff_supported": True,
-        "manual_handoff_note": (
-            "Run send-live.ps1 from a trusted local terminal or Claude Code session "
-            "when Codex sandbox escalation blocks live calls."
-        ),
+        "manual_handoff_note": note,
+        "paid_fable_opt_in_required": paid_fable,
+        "paid_fable_opt_in_granted": bool(getattr(args, "allow_paid_fable", False)),
     }
 
 
@@ -1913,6 +1979,8 @@ def write_report(
         f"| Auditor profile | {getattr(args, 'auditor_profile', 'custom')} |",
         f"| Config | {getattr(args, 'auditor_config_path', 'built-in')} |",
         f"| Live execution | {getattr(args, 'live_execution', 'manual')} |",
+        f"| Paid Fable opt-in required | {is_fable_model(args.model)} |",
+        f"| Paid Fable opt-in granted | {bool(getattr(args, 'allow_paid_fable', False))} |",
         f"| Approval mode | {getattr(args, 'approval_mode', 'single')} |",
         f"| Fallback status | {telemetry.get('fallback_status', 'unknown')} |",
         f"| Requested model | {telemetry.get('requested_model', args.model)} |",
@@ -2177,7 +2245,10 @@ def write_send_script(
     except ValueError:
         run_dir_arg = str(resolved_run_dir)
     project_root = str(resolved_cwd).replace("'", "''")
-    bridge_ps1 = str(Path(__file__).resolve().with_name("fable_audit.ps1")).replace("'", "''")
+    bridge_path = Path(__file__).resolve().with_name("frontier_audit.ps1")
+    if not bridge_path.is_file():
+        bridge_path = Path(__file__).resolve().with_name("fable_audit.ps1")
+    bridge_ps1 = str(bridge_path).replace("'", "''")
     bridge_py = str(Path(__file__).resolve()).replace("'", "''")
     run_dir_arg = run_dir_arg.replace("'", "''")
     profile = output_profile.replace("'", "''")
@@ -2221,7 +2292,7 @@ def write_send_script(
     common_args.extend(["  '--allow-external-send',", "  '--call'"])
     script = "\n".join(
         [
-            f'param([string] $Model = "{default_model}", [string] $Budget = "{default_budget}", [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens})',
+            f'param([string] $Model = "{default_model}", [string] $Budget = "{default_budget}", [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens}, [switch] $AllowPaidFable)',
             "$ErrorActionPreference = \"Stop\"",
             f"$ProjectRoot = '{project_root}'",
             f"$BridgePs1 = '{bridge_ps1}'",
@@ -2231,18 +2302,20 @@ def write_send_script(
             "$CommonArgs = @(",
             *common_args,
             ")",
+            "if ($AllowPaidFable) { $CommonArgs += '--allow-paid-fable' }",
             "Push-Location $ProjectRoot",
             "try {",
             "  if (Test-Path -LiteralPath $BridgePs1) {",
             "    & $BridgePs1 @CommonArgs",
             "    $ExitCode = $LASTEXITCODE",
             "  } else {",
-            "    $Python = $env:FABLE_AUDITOR_PYTHON",
+            "    $Python = $env:FRONTIER_AUDITOR_PYTHON",
+            "    if (-not $Python) { $Python = $env:FABLE_AUDITOR_PYTHON }",
             "    if (-not $Python) {",
             "      $PythonCommand = Get-Command python -ErrorAction SilentlyContinue",
             "      if (-not $PythonCommand) { $PythonCommand = Get-Command python3 -ErrorAction SilentlyContinue }",
             "      if (-not $PythonCommand) { $PythonCommand = Get-Command py -ErrorAction SilentlyContinue }",
-            "      if (-not $PythonCommand) { throw 'Python executable not found. Set FABLE_AUDITOR_PYTHON.' }",
+            "      if (-not $PythonCommand) { throw 'Python executable not found. Set FRONTIER_AUDITOR_PYTHON.' }",
             "      $Python = $PythonCommand.Source",
             "    }",
             "    & $Python $BridgePy @CommonArgs",
@@ -2428,7 +2501,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config",
-        help="Auditor config JSON. Defaults to <cwd>/.ai/fable-auditor/config.json, then bundled auditor-config.json.",
+        help="Auditor config JSON. Defaults to <cwd>/.ai/frontier-auditor/config.json, then legacy .ai/fable-auditor and bundled config.",
     )
     parser.add_argument("--auditor-profile", help="Profile name from the auditor config, such as opus5 or fable.")
     parser.add_argument(
@@ -2483,16 +2556,30 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--max-input-chars", type=int, default=DEFAULT_MAX_INPUT_CHARS)
     parser.add_argument("--max-diff-chars", type=int, default=DEFAULT_MAX_DIFF_CHARS)
     parser.add_argument("--max-file-chars", type=int, default=DEFAULT_MAX_FILE_CHARS)
-    parser.add_argument("--max-budget-usd", default=os.environ.get("FABLE_AUDITOR_MAX_BUDGET_USD", "0.20"))
+    parser.add_argument(
+        "--max-budget-usd",
+        default=env_with_legacy("FRONTIER_AUDITOR_MAX_BUDGET_USD", "FABLE_AUDITOR_MAX_BUDGET_USD", "0.20"),
+    )
     parser.add_argument("--reserved-output-tokens", type=int, help="Output-token reserve used for Fable budget fit checks.")
     parser.add_argument("--allow-budget-risk", action="store_true", help="Allow live calls even when budget is below the reserved-output minimum.")
+    parser.add_argument(
+        "--allow-paid-fable",
+        action="store_true",
+        help="Permit this individual metered Fable live call. Never restored from project policy or run artifacts.",
+    )
     parser.add_argument("--max-live-calls-per-goal", type=int, default=3, help="Per-goal live call cap. Set 0 to disable.")
     parser.add_argument("--max-live-cost-per-goal-usd", default="6.00", help="Per-goal cumulative live cost cap. Set 0 to disable.")
     parser.add_argument("--allow-repeat-packet", action="store_true", help="Allow resending the same packet_sha256 for the same goal_id.")
     parser.add_argument(
         "--max-live-prompt-tokens",
         type=int,
-        default=int(os.environ.get("FABLE_AUDITOR_MAX_LIVE_TOKENS", str(DEFAULT_MAX_LIVE_PROMPT_TOKENS))),
+        default=int(
+            env_with_legacy(
+                "FRONTIER_AUDITOR_MAX_LIVE_TOKENS",
+                "FABLE_AUDITOR_MAX_LIVE_TOKENS",
+                str(DEFAULT_MAX_LIVE_PROMPT_TOKENS),
+            )
+        ),
     )
     parser.add_argument("--timeout-sec", type=int, default=180)
     parser.add_argument("--claude-bin", default=os.environ.get("CLAUDE_BIN", "claude"))
@@ -2529,7 +2616,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Print a Markdown summary of .ai/audits/index.jsonl and exit.",
     )
     parser.add_argument("--approve-project-live-send", action="store_true", help="Persist project-level approval for Claude/Fable live audit sending.")
-    parser.add_argument("--require-project-approval", action="store_true", help="Require .ai/fable-auditor/project-policy.json before live calls.")
+    parser.add_argument(
+        "--require-project-approval",
+        action="store_true",
+        help="Require .ai/frontier-auditor/project-policy.json (or the legacy path) before live calls.",
+    )
     parser.add_argument("--emit-json-summary", action="store_true", help="Emit a final JSON_SUMMARY line for MCP/tool callers.")
     parser.add_argument("--latest-report", action="store_true", help="Print the latest known report summary for this cwd or global index.")
     parser.add_argument("--expect-prompt-sha256", help="Expected prompt.md SHA-256 when reusing a dry-run directory.")
@@ -2743,6 +2834,10 @@ def main(argv: list[str]) -> int:
             "Reused run directory has no stored prompt_sha256; pass --expect-prompt-sha256 for live external calls."
         )
         preflight["ok"] = False
+    budget_reason = budget_gate_reason(stats, args)
+    if args.preflight and budget_reason:
+        preflight["issues"].append(budget_gate_message(budget_reason, stats, args))
+        preflight["ok"] = False
     preflight["stats"] = stats
     write_json(run_dir / "packet.json", packet)
     write_json(run_dir / "stats.json", stats)
@@ -2804,10 +2899,12 @@ def main(argv: list[str]) -> int:
         print(cap_text(prompt, 4_000, "prompt preview"))
 
     if args.preflight:
-        terminal_reason = detect_terminal_reason(None, args, preflight)
+        terminal_reason = budget_reason or detect_terminal_reason(None, args, preflight)
         summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, None, args, terminal_reason)
         if args.emit_json_summary:
             emit_json_summary(summary)
+        if budget_reason:
+            return 68
         return 0 if preflight["ok"] else 65
 
     if not args.call and not args.mock:
@@ -2835,7 +2932,7 @@ def main(argv: list[str]) -> int:
         return 0
     if args.call and not args.mock and args.require_project_approval and not load_project_policy(cwd):
         preflight["warnings"].append(
-            f"Project live-send policy is missing. Approve once with --approve-project-live-send or MCP fable_audit_approve_project. Expected path: {project_policy_path(cwd)}"
+            f"Project live-send policy is missing. Approve once with --approve-project-live-send or MCP frontier_audit_approve_project. Expected path: {project_policy_path(cwd)}"
         )
         summary = finalize_run_artifacts(
             cwd,
@@ -2849,7 +2946,7 @@ def main(argv: list[str]) -> int:
             "needs_project_approval",
         )
         print("Refusing live Claude call: project approval policy is required for this cwd.")
-        print(f"Approval command: tools\\fable-auditor\\fable_audit.ps1 --approve-project-live-send")
+        print("Approval command: frontier_audit.ps1 --approve-project-live-send")
         if args.emit_json_summary:
             emit_json_summary(summary)
         return 66
@@ -2859,13 +2956,7 @@ def main(argv: list[str]) -> int:
         if args.emit_json_summary:
             emit_json_summary(summary)
         return 64
-    if args.call and not args.mock and not preflight["ok"]:
-        summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, None, args, "preflight_blocked")
-        print("Refusing live Claude call: external-send preflight failed.")
-        if args.emit_json_summary:
-            emit_json_summary(summary)
-        return 65
-    if args.call and not args.mock and budget_reserve_insufficient(stats, args):
+    if args.call and not args.mock and paid_fable_opt_in_required(args):
         summary = finalize_run_artifacts(
             cwd,
             run_dir,
@@ -2875,13 +2966,32 @@ def main(argv: list[str]) -> int:
             preflight,
             None,
             args,
-            "budget_reserve_insufficient",
+            "fable_paid_opt_in_required",
         )
-        estimate = stats.get("budget_estimate") or {}
-        print(
-            "Refusing live Claude call: max budget is below the reserved-output minimum "
-            f"({format_usd(args.max_budget_usd)} < {format_usd(estimate.get('estimated_min_budget_usd', 0))})."
+        print("Refusing metered Fable live call: this individual run has no paid-Fable opt-in.")
+        print("Pass --allow-paid-fable, or run send-live.ps1 with -AllowPaidFable, only after intentional approval.")
+        if args.emit_json_summary:
+            emit_json_summary(summary)
+        return 69
+    if args.call and not args.mock and not preflight["ok"]:
+        summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, None, args, "preflight_blocked")
+        print("Refusing live Claude call: external-send preflight failed.")
+        if args.emit_json_summary:
+            emit_json_summary(summary)
+        return 65
+    if args.call and not args.mock and budget_reason:
+        summary = finalize_run_artifacts(
+            cwd,
+            run_dir,
+            packet,
+            prompt,
+            stats,
+            preflight,
+            None,
+            args,
+            budget_reason,
         )
+        print(f"Refusing live Claude call: {budget_gate_message(budget_reason, stats, args)}")
         print("Pass --allow-budget-risk to override, or reduce output/context profile.")
         if args.emit_json_summary:
             emit_json_summary(summary)

@@ -32,7 +32,7 @@ process {
 end {
     $ScriptPath = Join-Path $PSScriptRoot "fable_audit.py"
     $Candidates = [System.Collections.Generic.List[string]]::new()
-    foreach ($Candidate in @($env:FABLE_AUDITOR_PYTHON, $env:PYTHON, "python", "python3")) {
+    foreach ($Candidate in @($env:FRONTIER_AUDITOR_PYTHON, $env:FABLE_AUDITOR_PYTHON, $env:PYTHON, "python", "python3")) {
         if ($Candidate -and $Candidate.Trim().Length -gt 0) {
             $Candidates.Add($Candidate)
         }
@@ -78,7 +78,7 @@ end {
     }
 
     if (-not $Python) {
-        Write-Error "Python executable not found. Set FABLE_AUDITOR_PYTHON to a Python 3 path."
+        Write-Error "Python executable not found. Set FRONTIER_AUDITOR_PYTHON (or legacy FABLE_AUDITOR_PYTHON) to a Python 3 path."
         exit 127
     }
 

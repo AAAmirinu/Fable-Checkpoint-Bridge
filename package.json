@@ -1,14 +1,25 @@
 {
-  "name": "fable-auditor-bridge",
-  "version": "0.2.1",
+  "name": "frontier-audit-bridge",
+  "version": "0.3.0",
   "description": "MCP server and CLI bridge for sparse frontier-model audit checkpoints.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AAAmirinu/Frontier-Audit-Bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AAAmirinu/Frontier-Audit-Bridge/issues"
+  },
+  "homepage": "https://github.com/AAAmirinu/Frontier-Audit-Bridge#readme",
   "type": "commonjs",
   "bin": {
+    "frontier-auditor-mcp": "./mcp-server.js",
     "fable-auditor-mcp": "./mcp-server.js"
   },
   "files": [
     "mcp-server.js",
+    "frontier_audit.py",
+    "frontier_audit.ps1",
     "fable_audit.py",
     "fable_audit.ps1",
     "auditor-config.json",

@@ -1,6 +1,6 @@
 # Security Policy
 
-Fable Auditor Bridge creates audit packets that may be sent to Claude Code and
+Frontier Audit Bridge creates audit packets that may be sent to Claude Code and
 Anthropic-hosted models when automatic live execution is explicitly enabled or
 the generated manual handoff script is run.
 
@@ -15,8 +15,9 @@ the generated manual handoff script is run.
   directory.
 - When conversation context is enabled, `packet.json`, `prompt.md`, and
   `report.md` can contain full user prompts and summaries of agent responses.
-- The global index defaults to `~/.ai/fable-auditor/global-index.jsonl` and can
-  be overridden with `FABLE_AUDITOR_GLOBAL_DIR`.
+- The global index defaults to `~/.ai/frontier-auditor/global-index.jsonl` and
+  can be overridden with `FRONTIER_AUDITOR_GLOBAL_DIR`. The legacy
+  `~/.ai/fable-auditor/` path and `FABLE_AUDITOR_GLOBAL_DIR` remain supported.
 
 ## Secrets
 

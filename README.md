@@ -1,9 +1,9 @@
-# Fable Auditor Bridge
+# Frontier Audit Bridge
 
-Fable Auditor Bridge lets a primary coding agent stay in control while invoking
-configured Claude Code models as sparse checkpoint auditors. The bundled
-configuration now defaults to Claude Opus 5, with Fable 5 available as a
-one-line profile switch.
+Frontier Audit Bridge lets a primary coding agent stay in control while invoking
+configured frontier models as sparse checkpoint auditors. The bundled
+configuration defaults to Claude Opus 5, with metered Fable 5 available as an
+explicit profile and per-run paid opt-in.
 
 The intended workflow is:
 
@@ -42,7 +42,7 @@ not a replacement for local tests or human review.
 
 - Python 3.10 or newer.
 - Node.js 18 or newer for MCP usage.
-- PowerShell for `fable_audit.ps1` convenience wrapper.
+- PowerShell for the optional `frontier_audit.ps1` convenience wrapper.
 - Claude Code CLI available as `claude` for live calls.
 
 No Python package dependencies are required.
@@ -52,14 +52,14 @@ No Python package dependencies are required.
 Clone this repository, then run the CLI directly:
 
 ```powershell
-python .\fable_audit.py --help
+python .\frontier_audit.py --help
 ```
 
 Optional editable Python install:
 
 ```powershell
 python -m pip install -e .
-fable-audit --help
+frontier-audit --help
 ```
 
 Optional Node/MCP check:
@@ -75,30 +75,31 @@ Add an MCP server entry that points to the cloned checkout:
 Windows:
 
 ```toml
-[mcp_servers.fable_auditor]
+[mcp_servers.frontier_auditor]
 command = "node"
-args = ["C:\\path\\to\\fable-auditor\\mcp-server.js"]
+args = ["C:\\path\\to\\frontier-audit-bridge\\mcp-server.js"]
 
-[mcp_servers.fable_auditor.env]
-FABLE_AUDITOR_DEFAULT_CWD = "C:\\path\\to\\your\\project"
-FABLE_AUDITOR_SCRIPT = "C:\\path\\to\\fable-auditor\\fable_audit.ps1"
+[mcp_servers.frontier_auditor.env]
+FRONTIER_AUDITOR_DEFAULT_CWD = "C:\\path\\to\\your\\project"
+FRONTIER_AUDITOR_SCRIPT = "C:\\path\\to\\frontier-audit-bridge\\frontier_audit.ps1"
+FRONTIER_AUDITOR_PYTHON = "C:\\path\\to\\python.exe"
 ```
 
 macOS / Linux:
 
 ```toml
-[mcp_servers.fable_auditor]
+[mcp_servers.frontier_auditor]
 command = "node"
-args = ["/path/to/fable-auditor/mcp-server.js"]
+args = ["/path/to/frontier-audit-bridge/mcp-server.js"]
 
-[mcp_servers.fable_auditor.env]
-FABLE_AUDITOR_DEFAULT_CWD = "/path/to/your/project"
-FABLE_AUDITOR_SCRIPT = "/path/to/fable-auditor/fable_audit.ps1"
-FABLE_AUDITOR_POWERSHELL = "pwsh"
+[mcp_servers.frontier_auditor.env]
+FRONTIER_AUDITOR_DEFAULT_CWD = "/path/to/your/project"
+FRONTIER_AUDITOR_SCRIPT = "/path/to/frontier-audit-bridge/frontier_audit.ps1"
+FRONTIER_AUDITOR_POWERSHELL = "pwsh"
 ```
 
-If `FABLE_AUDITOR_DEFAULT_CWD` is omitted, the MCP server uses its process
-working directory. For multi-project use, pass `cwd` in each `fable_audit_run`
+If `FRONTIER_AUDITOR_DEFAULT_CWD` is omitted, the MCP server uses its process
+working directory. For multi-project use, pass `cwd` in each `frontier_audit_run`
 call.
 
 On macOS, install PowerShell Core if `pwsh` is not already available:
@@ -109,7 +110,20 @@ brew install powershell
 
 On Linux, install PowerShell Core using the package instructions for your
 distribution. The MCP server defaults to `powershell.exe` on Windows and `pwsh`
-elsewhere. Set `FABLE_AUDITOR_POWERSHELL` if your executable has a custom path.
+elsewhere. When `FRONTIER_AUDITOR_PYTHON` is configured, MCP invokes
+`frontier_audit.py` directly to avoid shell lookup failures. Set
+`FRONTIER_AUDITOR_FORCE_POWERSHELL=1` to force the wrapper path.
+
+### 0.3 Compatibility
+
+Version 0.3 introduced the model-neutral product and interface names. New
+integrations should use `frontier_auditor`, `frontier_audit_*`,
+`frontier_audit.py`/`.ps1`, `FRONTIER_AUDITOR_*`, and
+`.ai/frontier-auditor/`.
+
+The previous `fable_auditor`, `fable_audit_*`, `fable_audit.py`/`.ps1`,
+`FABLE_AUDITOR_*`, and `.ai/fable-auditor/` names remain supported as legacy
+aliases. They do not select or authorize the Fable model.
 
 ## Auditor Configuration
 
@@ -124,7 +138,7 @@ default:
 ```
 
 To switch back to Fable, change `active_profile` to `fable`. For a project-only
-choice, create `<project>/.ai/fable-auditor/config.json` with only the values to
+choice, create `<project>/.ai/frontier-auditor/config.json` with only the values to
 override:
 
 ```json
@@ -133,9 +147,15 @@ override:
 }
 ```
 
-Precedence is: `--config`, `FABLE_AUDITOR_CONFIG`, project-local config, bundled
+Precedence is: `--config`, `FRONTIER_AUDITOR_CONFIG`, project-local config,
+legacy `FABLE_AUDITOR_CONFIG`, bundled
 config. `--auditor-profile` and `--model` override the selected profile for one
 run.
+
+Selecting the Fable profile does not authorize a paid live call. Packet builds,
+mock runs, and preflight remain available, but every metered Fable live run also
+requires `--allow-paid-fable` or `-AllowPaidFable` on its generated handoff
+script. Project live-send approval never substitutes for this per-run opt-in.
 
 The Opus 5 profile uses the official `claude-opus-5` model ID and public API
 rates of `$5/MTok` input and `$25/MTok` output. Fable uses `$10/MTok` input and
@@ -153,7 +173,7 @@ older or undetectable versions.
 Build artifacts without calling Claude Code:
 
 ```powershell
-python .\fable_audit.py `
+python .\frontier_audit.py `
   --preset minimal `
   --goal "Review the plan before implementation" `
   --notes "Dry run only." `
@@ -163,7 +183,7 @@ python .\fable_audit.py `
 Mock parser and artifact handling without network/model cost:
 
 ```powershell
-python .\fable_audit.py `
+python .\frontier_audit.py `
   --goal "Mock-test the bridge" `
   --mock
 ```
@@ -171,7 +191,7 @@ python .\fable_audit.py `
 Prepare a live call after reviewing `packet.json` and `prompt.md`:
 
 ```powershell
-python .\fable_audit.py `
+python .\frontier_audit.py `
   --preset diff `
   --goal "Audit the current diff before merge" `
   --call
@@ -182,6 +202,7 @@ With the bundled configuration this returns
 the generated `send-live.ps1` from a trusted local terminal to perform the
 exact hash-checked call. MCP always forces manual mode. Direct CLI execution
 remains available only with `--live-execution auto --allow-external-send`.
+For Fable, direct live execution additionally requires `--allow-paid-fable`.
 
 ## Manual Live Handoff
 
@@ -206,7 +227,7 @@ The same fields are present in `summary.json` and MCP `structuredContent`.
 Example:
 
 ```powershell
-python .\fable_audit.py `
+python .\frontier_audit.py `
   --preset diff `
   --goal "Audit this PR" `
   --preflight `
@@ -221,6 +242,14 @@ human handoff. The bridge does not disable or bypass a host application's
 security policy. Generated handoff scripts are UTF-8 BOM encoded for Windows
 PowerShell 5 and preserve checkpoint questions/options, output reserve, and
 per-goal call/cost limits from the reviewed packet.
+
+For a Fable run, the ordinary command stops with
+`terminal_reason=fable_paid_opt_in_required` and spends nothing. Add the switch
+only for the individual run you intend to pay for:
+
+```powershell
+& '.ai\audits\20260707-120000-audit-this-pr\send-live.ps1' -AllowPaidFable
+```
 
 Fable `max` depth defaults to a `$3.00` ceiling. This is intentionally more
 conservative than raw primary-model token pricing because real MAX runs can
@@ -248,10 +277,10 @@ CLI callers can provide the same structure using `--conversation-file`:
 ```
 
 ```powershell
-python .\fable_audit.py `
+python .\frontier_audit.py `
   --preset checkpoint `
   --goal "Check whether the implementation plan is needlessly broad" `
-  --conversation-file .\.ai\fable-auditor\conversation.json `
+  --conversation-file .\.ai\frontier-auditor\conversation.json `
   --call
 ```
 
@@ -282,8 +311,8 @@ Use checkpoint audits when the primary agent needs a decision at a large-goal
 gate, not a second implementation thread.
 
 ```powershell
-"pytest: 38 passed; changed files: fable_audit.py, mcp-server.js, tests" |
-python .\fable_audit.py `
+"pytest: 67 passed; changed files: frontier_audit.py, fable_audit.py, mcp-server.js, tests" |
+python .\frontier_audit.py `
   --preset checkpoint `
   --audit-depth standard `
   --model fable `
@@ -349,7 +378,7 @@ large transcript. Build a fresh council packet:
 Example Fable-first planning checkpoint:
 
 ```powershell
-python .\fable_audit.py `
+python .\frontier_audit.py `
   --preset checkpoint `
   --audit-depth deep `
   --model fable `
@@ -365,7 +394,7 @@ python .\fable_audit.py `
 Example future implementation/math checkpoint:
 
 ```powershell
-python .\fable_audit.py `
+python .\frontier_audit.py `
   --preset diff `
   --audit-depth deep `
   --model gpt-5.6-sol `
@@ -387,7 +416,13 @@ when their budget is below the recommended completion budget:
 
 ```text
 terminal_reason=budget_reserve_insufficient
+terminal_reason=budget_below_recommended
 ```
+
+`budget_reserve_insufficient` compares the ceiling with
+`estimated_min_budget_usd`. `budget_below_recommended` compares deep/MAX runs
+with `recommended_budget_usd`, so reports never claim that a larger budget is
+numerically below a smaller minimum.
 
 Override only when partial output is acceptable:
 
@@ -442,27 +477,31 @@ The latest local summary is written to:
 The global index defaults to:
 
 ```text
-~/.ai/fable-auditor/global-index.jsonl
+~/.ai/frontier-auditor/global-index.jsonl
 ```
 
 Override it with:
 
 ```powershell
-$env:FABLE_AUDITOR_GLOBAL_DIR = "C:\path\to\global-index-dir"
+$env:FRONTIER_AUDITOR_GLOBAL_DIR = "C:\path\to\global-index-dir"
 ```
+
+If the new default directory does not exist but the legacy
+`~/.ai/fable-auditor/` directory does, the bridge continues using the legacy
+index so existing history remains visible.
 
 ## Project Approval
 
 Single-run approval is the default. For project-level approval:
 
 ```powershell
-python .\fable_audit.py --approve-project-live-send
+python .\frontier_audit.py --approve-project-live-send
 ```
 
 Then require that policy for live calls:
 
 ```powershell
-python .\fable_audit.py `
+python .\frontier_audit.py `
   --goal "Audit with project policy" `
   --call `
   --require-project-approval
@@ -471,8 +510,15 @@ python .\fable_audit.py `
 Project approval creates:
 
 ```text
-.ai/fable-auditor/project-policy.json
+.ai/frontier-auditor/project-policy.json
 ```
+
+An existing `.ai/fable-auditor/project-policy.json` remains valid and is reused
+until a policy exists at the new path.
+
+This policy approves the project-data route only. It does not authorize metered
+Fable usage; each Fable live run still needs `--allow-paid-fable` or
+`-AllowPaidFable`.
 
 This is an operational convenience. It does not bypass Claude Code, UI, network,
 or organization-level policy controls.
@@ -493,7 +539,7 @@ avoid committing `.ai/audits/`, `packet.json`, `prompt.md`, `run.json`,
 ## Tests
 
 ```powershell
-python -m py_compile .\fable_audit.py
+python -m py_compile .\frontier_audit.py .\fable_audit.py
 node --check .\mcp-server.js
 python -m unittest discover -s tests
 ```

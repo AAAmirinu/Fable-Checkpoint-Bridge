@@ -64,10 +64,18 @@ uncertainty, and budget constraints.
 ## Runtime Configuration
 
 - Select the default auditor with `auditor-config.json` or the project-local
-  `.ai/fable-auditor/config.json`. Use `active_profile: opus5` for delivery
+  `.ai/frontier-auditor/config.json`. Use `active_profile: opus5` for delivery
   efficiency and `active_profile: fable` for long-horizon direction review.
 - Keep `live_execution: manual` as the default. MCP calls prepare a hash-checked
   `send-live.ps1`; a trusted local terminal runs the actual external call.
+- Treat Fable as a metered, exceptional auditor. Selecting the Fable profile,
+  approving a project data route, or reusing an old packet never authorizes
+  spend. Each Fable live run must be explicitly opted in with
+  `--allow-paid-fable` or `-AllowPaidFable`; Opus 5 remains the default.
+- Use the model-neutral `frontier_audit_*` MCP tools and
+  `frontier_audit.py`/`frontier_audit.ps1` entrypoints in new integrations.
+  The `fable_audit_*`, `fable_audit.py`, `FABLE_AUDITOR_*`, and
+  `.ai/fable-auditor/` names are legacy compatibility aliases.
 - MCP always forces manual mode. Use `live_execution: auto` only from a trusted
   direct CLI or generated `send-live.ps1` path when the host environment permits
   external Claude Code calls. Do not attempt to bypass a host approval or

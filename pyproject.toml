@@ -3,14 +3,14 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "fable-auditor-bridge"
-version = "0.2.1"
+name = "frontier-audit-bridge"
+version = "0.3.0"
 description = "A frontier-model audit bridge for sparse high-cost review checkpoints."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 authors = [
-  { name = "Fable Auditor Bridge contributors" }
+  { name = "Frontier Audit Bridge contributors" }
 ]
 keywords = ["claude-code", "mcp", "audit", "agent", "codex", "fable", "opus", "model-council"]
 classifiers = [
@@ -26,11 +26,17 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/AAAmirinu/Frontier-Audit-Bridge"
+Issues = "https://github.com/AAAmirinu/Frontier-Audit-Bridge/issues"
+Repository = "https://github.com/AAAmirinu/Frontier-Audit-Bridge.git"
+
 [project.scripts]
+frontier-audit = "fable_audit:cli"
 fable-audit = "fable_audit:cli"
 
 [tool.setuptools]
-py-modules = ["fable_audit"]
+py-modules = ["frontier_audit", "fable_audit"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
