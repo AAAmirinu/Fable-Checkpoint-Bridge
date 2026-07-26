@@ -634,6 +634,43 @@ class FableAuditTests(unittest.TestCase):
             packet = json.loads(Path(summary["packet_path"]).read_text(encoding="utf-8"))
         self.assertIn("stdin evidence marker", packet["notes"])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows launcher fallback coverage")
+    def test_powershell_wrapper_skips_broken_python_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            broken_python = Path(tmp) / "broken-python.cmd"
+            broken_python.write_text("@exit /b 9\r\n", encoding="ascii")
+            env = test_env(
+                {
+                    "FABLE_AUDITOR_PYTHON": str(broken_python),
+                    "PATH": str(Path(sys.executable).parent)
+                    + os.pathsep
+                    + os.environ.get("PATH", ""),
+                }
+            )
+            cmd = [
+                *powershell_file_args(SCRIPT_PATH),
+                "--goal",
+                "python fallback",
+                "--no-git",
+                "--hide-cwd",
+                "--preflight",
+                "--emit-json-summary",
+                "--out-dir",
+                "audits",
+                "--tag",
+                "python-fallback",
+            ]
+            completed = subprocess.run(
+                cmd,
+                cwd=tmp,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            self.assertEqual(json_summary_from_stdout(completed.stdout)["terminal_reason"], "preflight_ok")
+
     def test_live_call_requires_external_send_ack(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cmd = [
