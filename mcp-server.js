@@ -2,12 +2,27 @@
 "use strict";
 
 const { spawn } = require("child_process");
+const fs = require("fs/promises");
 const path = require("path");
 
-const DEFAULT_CWD = process.env.FABLE_AUDITOR_DEFAULT_CWD || process.cwd();
+const DEFAULT_CWD =
+  process.env.FRONTIER_AUDITOR_DEFAULT_CWD ||
+  process.env.FABLE_AUDITOR_DEFAULT_CWD ||
+  process.cwd();
 const DEFAULT_SCRIPT =
+  process.env.FRONTIER_AUDITOR_SCRIPT ||
   process.env.FABLE_AUDITOR_SCRIPT ||
-  path.join(__dirname, "fable_audit.ps1");
+  path.join(__dirname, "frontier_audit.ps1");
+const DEFAULT_PYTHON =
+  process.env.FRONTIER_AUDITOR_PYTHON ||
+  process.env.FABLE_AUDITOR_PYTHON ||
+  "";
+const DEFAULT_PYTHON_SCRIPT =
+  process.env.FRONTIER_AUDITOR_PYTHON_SCRIPT ||
+  process.env.FABLE_AUDITOR_PYTHON_SCRIPT ||
+  (DEFAULT_SCRIPT.toLowerCase().endsWith(".py")
+    ? DEFAULT_SCRIPT
+    : path.join(path.dirname(DEFAULT_SCRIPT), "frontier_audit.py"));
 const MAX_OUTPUT_BYTES = 128 * 1024;
 
 let buffer = "";
@@ -66,7 +81,7 @@ async function route(message) {
       return {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "fable-auditor", version: "0.1.0" },
+        serverInfo: { name: "frontier-auditor", version: "0.3.0" },
       };
     case "tools/list":
       return { tools: toolDefinitions() };
@@ -91,8 +106,15 @@ function toolDefinitions() {
       },
       model: {
         type: "string",
-        default: "fable",
-        description: "Claude Code model alias or full model name.",
+        description: "Claude Code model alias or full model name. Overrides the configured auditor profile.",
+      },
+      auditorProfile: {
+        type: "string",
+        description: "Profile from auditor-config.json, normally opus5 or fable.",
+      },
+      configFile: {
+        type: "string",
+        description: "Optional auditor config path. Project-local config is discovered automatically.",
       },
       mode: {
         type: "string",
@@ -101,6 +123,25 @@ function toolDefinitions() {
         description: "preflight spends no tokens; mock parses locally; call sends the packet to Claude Code.",
       },
       notes: { type: "string", description: "Extra compact context for the auditor." },
+      conversationHistory: {
+        type: "array",
+        maxItems: 50,
+        items: {
+          type: "object",
+          required: ["role", "content"],
+          properties: {
+            role: { type: "string", enum: ["user", "assistant"] },
+            content: { type: "string", maxLength: 100000 },
+            summary: { type: "string", maxLength: 10000, description: "Preferred compact form for assistant turns." },
+            timestamp: { type: "string" },
+          },
+        },
+        description: "Recent Codex conversation. User prompts are retained; assistant turns are summarized/capped.",
+      },
+      conversationFile: {
+        type: "string",
+        description: "Existing JSON conversation file, resolved from cwd when relative.",
+      },
       tag: { type: "string", description: "Optional artifact directory tag." },
       auditKind: {
         type: "string",
@@ -181,7 +222,7 @@ function toolDefinitions() {
       },
       maxLiveCostPerGoalUsd: {
         type: "string",
-        default: "2.00",
+        default: "6.00",
         description: "Per-goal cumulative live cost cap. 0 disables the cap.",
       },
       allowRepeatPacket: {
@@ -230,39 +271,68 @@ function toolDefinitions() {
       },
     },
   };
+  const historyInputSchema = {
+    type: "object",
+    properties: {
+      cwd: { type: "string", description: "Project cwd whose audit history should be summarized." },
+      timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
+    },
+  };
+  const projectInputSchema = {
+    type: "object",
+    properties: {
+      cwd: { type: "string", description: "Project cwd to approve." },
+      timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
+    },
+  };
+  const latestInputSchema = {
+    type: "object",
+    properties: {
+      cwd: { type: "string", description: "Project cwd to inspect." },
+      timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
+    },
+  };
   return [
     {
-      name: "fable_audit_run",
+      name: "frontier_audit_run",
       description:
-        "Build a compact Fable/Claude Code audit packet, optionally call Claude Code, and write packet/report artifacts.",
+        "Build a configured frontier-model audit packet, optionally call Claude Code, and write packet/report artifacts.",
+      inputSchema: runInputSchema,
+    },
+    {
+      name: "frontier_audit_summarize_history",
+      description: "Summarize .ai/audits/index.jsonl as Markdown.",
+      inputSchema: historyInputSchema,
+    },
+    {
+      name: "frontier_audit_approve_project",
+      description: "Persist project-level approval for Claude/Fable live audit sending.",
+      inputSchema: projectInputSchema,
+    },
+    {
+      name: "frontier_audit_latest_report",
+      description: "Return the latest frontier auditor report summary for a project or global index.",
+      inputSchema: latestInputSchema,
+    },
+    {
+      name: "fable_audit_run",
+      description: "Legacy alias for frontier_audit_run.",
       inputSchema: runInputSchema,
     },
     {
       name: "fable_audit_summarize_history",
-      description: "Summarize .ai/audits/index.jsonl as Markdown.",
-      inputSchema: { type: "object", properties: {} },
+      description: "Legacy alias for frontier_audit_summarize_history.",
+      inputSchema: historyInputSchema,
     },
     {
       name: "fable_audit_approve_project",
-      description: "Persist project-level approval for Claude/Fable live audit sending.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          cwd: { type: "string", description: "Project cwd to approve." },
-          timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
-        },
-      },
+      description: "Legacy alias for frontier_audit_approve_project.",
+      inputSchema: projectInputSchema,
     },
     {
       name: "fable_audit_latest_report",
-      description: "Return the latest Fable auditor report summary for a project or global index.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          cwd: { type: "string", description: "Project cwd to inspect." },
-          timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
-        },
-      },
+      description: "Legacy alias for frontier_audit_latest_report.",
+      inputSchema: latestInputSchema,
     },
   ];
 }
@@ -271,17 +341,36 @@ async function callTool(params) {
   const name = params.name;
   const args = params.arguments || {};
   const cwd = resolveCwd(args.cwd);
-  if (name === "fable_audit_approve_project") {
+  if (name === "frontier_audit_approve_project" || name === "fable_audit_approve_project") {
     return runAudit(["--approve-project-live-send", "--emit-json-summary"], args.timeoutMs || 60000, cwd);
   }
-  if (name === "fable_audit_latest_report") {
+  if (name === "frontier_audit_latest_report" || name === "fable_audit_latest_report") {
     return runAudit(["--latest-report", "--emit-json-summary"], args.timeoutMs || 60000, cwd);
   }
-  if (name === "fable_audit_summarize_history") {
-    return runAudit(["--summarize-history"], args.timeoutMs || 60000, cwd);
+  if (name === "frontier_audit_summarize_history" || name === "fable_audit_summarize_history") {
+    return runAudit(["--summarize-history", "--emit-json-summary"], args.timeoutMs || 60000, cwd);
   }
-  if (name === "fable_audit_run") {
-    return runAudit([...buildRunArgs(args), "--emit-json-summary"], args.timeoutMs || 180000, cwd);
+  if (name === "frontier_audit_run" || name === "fable_audit_run") {
+    let tempDir = null;
+    try {
+      if (Array.isArray(args.conversationHistory)) {
+        const serializedConversation = JSON.stringify({ turns: args.conversationHistory });
+        if (Buffer.byteLength(serializedConversation, "utf8") > 512 * 1024) {
+          throw new Error("conversationHistory exceeds the 512 KiB MCP limit");
+        }
+        const tempRoot = path.join(cwd, ".ai", "frontier-auditor", ".tmp");
+        await fs.mkdir(tempRoot, { recursive: true });
+        tempDir = await fs.mkdtemp(path.join(tempRoot, "request-"));
+        const conversationPath = path.join(tempDir, "conversation.json");
+        await fs.writeFile(conversationPath, serializedConversation, { encoding: "utf8", mode: 0o600 });
+        args.conversationFile = conversationPath;
+      }
+      return await runAudit([...buildRunArgs(args), "--emit-json-summary"], args.timeoutMs || 180000, cwd);
+    } finally {
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
   }
   throw new Error(`Unknown tool: ${name}`);
 }
@@ -292,9 +381,21 @@ function buildRunArgs(input) {
     input.preset || "minimal",
     "--goal",
     String(input.goal || ""),
-    "--model",
-    input.model || "fable",
+    "--live-execution",
+    "manual",
   ];
+  if (input.configFile) {
+    args.push("--config", String(input.configFile));
+  }
+  if (input.auditorProfile) {
+    args.push("--auditor-profile", String(input.auditorProfile));
+  }
+  if (input.model) {
+    args.push("--model", String(input.model));
+  }
+  if (input.conversationFile) {
+    args.push("--conversation-file", String(input.conversationFile));
+  }
   if (input.notes) {
     args.push("--notes", String(input.notes));
   }
@@ -393,24 +494,41 @@ function resolveCwd(rawCwd) {
 
 function runAudit(args, timeoutMs, cwd) {
   return new Promise((resolve, reject) => {
-    // Windows PowerShell is powershell.exe; PowerShell Core on macOS/Linux is pwsh.
-    // FABLE_AUDITOR_POWERSHELL remains the explicit override for custom installs.
-    const command =
-      process.env.FABLE_AUDITOR_POWERSHELL || (process.platform === "win32" ? "powershell.exe" : "pwsh");
-    const powerShellArgs = ["-NoProfile"];
-    if (process.platform === "win32") {
-      powerShellArgs.push("-ExecutionPolicy", "Bypass");
+    let command;
+    let commandArgs;
+    if (
+      DEFAULT_PYTHON &&
+      process.env.FRONTIER_AUDITOR_FORCE_POWERSHELL !== "1" &&
+      process.env.FABLE_AUDITOR_FORCE_POWERSHELL !== "1"
+    ) {
+      command = DEFAULT_PYTHON;
+      commandArgs = [DEFAULT_PYTHON_SCRIPT, ...args];
+    } else {
+      // PowerShell remains the portable fallback when no Python path is configured.
+      command =
+        process.env.FRONTIER_AUDITOR_POWERSHELL ||
+        process.env.FABLE_AUDITOR_POWERSHELL ||
+        (process.platform === "win32" ? "powershell.exe" : "pwsh");
+      commandArgs = ["-NoProfile"];
+      if (process.platform === "win32") {
+        commandArgs.push("-ExecutionPolicy", "Bypass");
+      }
+      commandArgs.push("-File", DEFAULT_SCRIPT, ...args);
     }
-    powerShellArgs.push("-File", DEFAULT_SCRIPT, ...args);
-    const child = spawn(command, powerShellArgs, {
+    const child = spawn(command, commandArgs, {
       cwd,
       windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONIOENCODING: "utf-8",
+        PYTHONUTF8: "1",
+      },
     });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error(`fable_audit timed out after ${timeoutMs}ms`));
+      reject(new Error(`frontier_audit timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     child.stdout.on("data", (chunk) => {
@@ -435,11 +553,22 @@ function runAudit(args, timeoutMs, cwd) {
         "stderr:",
         stderr || "(empty)",
       ].join("\n");
-      const isApprovalNeeded = summary && summary.terminal_reason === "needs_project_approval";
+      const nonFatalReasons = new Set([
+        "needs_project_approval",
+        "external_send_not_allowed",
+        "fable_paid_opt_in_required",
+        "budget_reserve_insufficient",
+        "budget_below_recommended",
+        "duplicate_packet",
+        "call_cap_exceeded",
+        "external_review_blocked",
+        "manual_handoff_required",
+      ]);
+      const isNonFatalStop = summary && nonFatalReasons.has(summary.terminal_reason);
       resolve({
         content: [{ type: "text", text }],
         structuredContent: summary || {},
-        isError: code !== 0 && !isApprovalNeeded,
+        isError: code !== 0 && !isNonFatalStop,
       });
     });
   });

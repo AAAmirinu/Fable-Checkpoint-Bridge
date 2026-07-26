@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Build a compact audit packet and optionally ask Claude Code to review it.
+"""Build an audit packet and optionally ask a configured Claude auditor to review it.
 
-The intended steady state is Codex as the main implementation agent and
-Fable as a high-cost, read-only auditor. Until Fable is available, pass
-``--model opus`` or another Claude Code model alias for smoke tests.
+Codex remains the main implementation agent. The configured auditor is a
+read-only checkpoint reviewer selected from ``auditor-config.json``.
 """
 
 from __future__ import annotations
@@ -28,7 +27,25 @@ DEFAULT_MAX_FILE_CHARS = 16_000
 DEFAULT_MAX_LIVE_PROMPT_TOKENS = 8_000
 DEFAULT_OPUS_FABLE_MIN_BUDGET_USD = 0.08
 TOKEN_CHAR_RATIO = 4
-GLOBAL_AUDITOR_DIR = Path(os.environ.get("FABLE_AUDITOR_GLOBAL_DIR", str(Path.home() / ".ai" / "fable-auditor")))
+DEFAULT_CONFIG_FILENAME = "auditor-config.json"
+FRONTIER_AUDITOR_DIRNAME = "frontier-auditor"
+LEGACY_AUDITOR_DIRNAME = "fable-auditor"
+
+
+def env_with_legacy(primary: str, legacy: str, default: str | None = None) -> str | None:
+    return os.environ.get(primary) or os.environ.get(legacy) or default
+
+
+def default_global_auditor_dir() -> Path:
+    configured = env_with_legacy("FRONTIER_AUDITOR_GLOBAL_DIR", "FABLE_AUDITOR_GLOBAL_DIR")
+    if configured:
+        return Path(configured)
+    current = Path.home() / ".ai" / FRONTIER_AUDITOR_DIRNAME
+    legacy = Path.home() / ".ai" / LEGACY_AUDITOR_DIRNAME
+    return legacy if legacy.exists() and not current.exists() else current
+
+
+GLOBAL_AUDITOR_DIR = default_global_auditor_dir()
 NOISY_UNTRACKED_PREFIXES = (
     ".ai/audits/",
     ".antigravity-reports/",
@@ -95,7 +112,10 @@ AUDIT_SCHEMA: dict[str, Any] = {
 EXPECTED_PRIMARY_MODELS = {
     "fable": "claude-fable-5",
     "claude-fable-5": "claude-fable-5",
-    "opus": "claude-opus-4-8",
+    "opus5": "claude-opus-5",
+    "opus-5": "claude-opus-5",
+    "claude-opus-5": "claude-opus-5",
+    "opus": "claude-opus-5",
     "claude-opus-4-8": "claude-opus-4-8",
 }
 
@@ -132,7 +152,7 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_diff_chars": 90_000,
         "max_file_chars": 28_000,
         "max_live_prompt_tokens": 60_000,
-        "max_budget_usd": "1.50",
+        "max_budget_usd": "3.00",
         "output_profile": "standard",
         "timeout_sec": 600,
     },
@@ -145,6 +165,68 @@ EXPECTED_OUTPUT_TOKENS_BY_DEPTH = {
     "max": 8_000,
 }
 
+DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
+    "config_version": 1,
+    "active_profile": "opus5",
+    "live_execution": "manual",
+    "conversation": {
+        "enabled": True,
+        "max_turns": 24,
+        "max_user_chars": 48_000,
+        "max_assistant_chars": 16_000,
+        "assistant_chars_per_turn": 1_200,
+    },
+    "profiles": {
+        "opus5": {
+            "model": "claude-opus-5",
+            "role": "delivery_efficiency_auditor",
+            "input_usd_per_mtok": 5.0,
+            "output_usd_per_mtok": 25.0,
+            "depth_overrides": {
+                "quick": {
+                    "max_input_chars": 12_000,
+                    "max_diff_chars": 5_000,
+                    "max_file_chars": 2_500,
+                    "max_live_prompt_tokens": 4_000,
+                    "max_budget_usd": "0.12",
+                    "output_profile": "compact",
+                },
+                "standard": {
+                    "max_input_chars": 80_000,
+                    "max_diff_chars": 30_000,
+                    "max_file_chars": 12_000,
+                    "max_live_prompt_tokens": 24_000,
+                    "max_budget_usd": "0.35",
+                    "output_profile": "compact",
+                },
+                "deep": {
+                    "max_input_chars": 240_000,
+                    "max_diff_chars": 100_000,
+                    "max_file_chars": 32_000,
+                    "max_live_prompt_tokens": 70_000,
+                    "max_budget_usd": "1.00",
+                    "output_profile": "standard",
+                },
+                "max": {
+                    "max_input_chars": 600_000,
+                    "max_diff_chars": 250_000,
+                    "max_file_chars": 80_000,
+                    "max_live_prompt_tokens": 170_000,
+                    "max_budget_usd": "2.25",
+                    "output_profile": "standard",
+                },
+            },
+        },
+        "fable": {
+            "model": "claude-fable-5",
+            "role": "direction_and_long_horizon_auditor",
+            "input_usd_per_mtok": 10.0,
+            "output_usd_per_mtok": 50.0,
+            "depth_overrides": AUDIT_DEPTH_DEFAULTS,
+        },
+    },
+}
+
 AUTONOMY_DECISIONS = ("continue", "pivot", "stop", "ask_user", "escalate_budget")
 NON_LIVE_TERMINAL_REASONS = {
     "preflight_ok",
@@ -153,9 +235,12 @@ NON_LIVE_TERMINAL_REASONS = {
     "mock_completed",
     "external_send_not_allowed",
     "needs_project_approval",
+    "fable_paid_opt_in_required",
     "budget_reserve_insufficient",
+    "budget_below_recommended",
     "duplicate_packet",
     "call_cap_exceeded",
+    "manual_handoff_required",
 }
 LIVE_ATTEMPT_TERMINAL_REASONS = {
     "completed",
@@ -165,11 +250,15 @@ LIVE_ATTEMPT_TERMINAL_REASONS = {
     "claude_error",
     "timeout",
     "policy_blocked",
+    "external_review_blocked",
 }
 
 
 AUTHORIZATION_HEADER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^\r\n]+")
 GENERIC_SECRET_RE = re.compile(r"(?i)(api[_-]?key|secret|token|password)(\s*[:=]\s*)([^\s'\"`]+)")
+QUOTED_SECRET_RE = re.compile(
+    r'''(?i)(["'](?:api[_-]?key|secret|token|password|authorization)["']\s*:\s*)(["'])(.*?)(\2)'''
+)
 OPENAI_KEY_RE = re.compile(r"sk-[A-Za-z0-9_\-]{20,}")
 BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9_\-\.=]{20,}")
 PRIVATE_KEY_BLOCK_RE = re.compile(
@@ -184,6 +273,7 @@ CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff00-\uffef]")
 
 def redact(text: str) -> str:
     redacted = PRIVATE_KEY_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    redacted = QUOTED_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}", redacted)
     redacted = AUTHORIZATION_HEADER_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", redacted)
     redacted = GENERIC_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", redacted)
     redacted = OPENAI_KEY_RE.sub("[REDACTED]", redacted)
@@ -317,12 +407,22 @@ def build_packet(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
     if args.stdin_notes:
         notes = (notes + "\n" + sys.stdin.read()).strip()
 
+    conversation_context = cap_conversation_context(
+        read_conversation_history(args, cwd),
+        max(2_000, int(args.max_input_chars * 0.45)),
+    )
+    profile = getattr(args, "auditor_profile_settings", {})
+    input_rate, output_rate = model_pricing(args)
     packet: dict[str, Any] = {
         "packet_version": 1,
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "cwd": "[hidden]" if args.hide_cwd else str(cwd),
         "goal": args.goal,
-        "auditor_role": "High-cost read-only auditor. Codex remains the implementer and user-facing agent.",
+        "auditor_role": "Read-only checkpoint auditor. Codex remains the implementer and user-facing agent.",
+        "auditor_profile": getattr(args, "auditor_profile", "custom"),
+        "auditor_objective": str(profile.get("role") or "general_review") if isinstance(profile, dict) else "general_review",
+        "auditor_config_path": getattr(args, "auditor_config_path", "built-in"),
+        "live_execution": getattr(args, "live_execution", "manual"),
         "requested_model": args.model,
         "expected_primary_model": expected_primary_model(args.model),
         "output_profile": args.output_profile,
@@ -332,6 +432,7 @@ def build_packet(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
         "context_profile": args.context_profile,
         "preset": args.preset or "custom",
         "notes": cap_text(notes, 12_000, "notes") if notes else "",
+        "conversation_context": conversation_context,
         "included_files": read_included_files(args.include_file, cwd, args.max_file_chars),
         "limits": {
             "max_input_chars": args.max_input_chars,
@@ -340,6 +441,19 @@ def build_packet(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
             "max_live_prompt_tokens": args.max_live_prompt_tokens,
             "max_budget_usd": args.max_budget_usd,
             "reserved_output_tokens": args.reserved_output_tokens,
+        },
+        "execution_policy": {
+            "budget_estimator_version": 2,
+            "recommended_budget_floor_usd": depth_budget_floor(args),
+            "expected_output_tokens": EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500),
+            "input_usd_per_mtok": input_rate,
+            "output_usd_per_mtok": output_rate,
+            "approval_mode": args.approval_mode,
+            "timeout_sec": args.timeout_sec,
+            "max_live_calls_per_goal": args.max_live_calls_per_goal,
+            "max_live_cost_per_goal_usd": args.max_live_cost_per_goal_usd,
+            "allow_repeat_packet": args.allow_repeat_packet,
+            "allow_budget_risk": args.allow_budget_risk,
         },
         "review_policy": {
             "do_not_modify_files": True,
@@ -406,11 +520,33 @@ def build_prompt(packet: dict[str, Any]) -> str:
         "- Base every finding on evidence in the packet. Do not invent files or facts.",
         "- Focus on correctness, security, regressions, tests, missing evidence, and operational risk.",
         "- Be concise. Prefer a small number of high-signal findings.",
-        "- Keep Fable output short: return only evidence needed for implementation decisions, not extended explanations.",
+        "- Keep auditor output short: return only evidence needed for implementation decisions, not extended explanations.",
         f"- Output profile: {packet.get('output_profile', 'standard')}. Keep every field within the JSON schema limits.",
         "- If the packet is insufficient, use verdict \"needs_more_evidence\" and ask for the smallest extra snippets needed.",
         "- Include cost_control_notes explaining how Codex can avoid another expensive auditor call.",
     ]
+    if packet.get("auditor_objective") == "delivery_efficiency_auditor":
+        lines.extend(
+            [
+                "",
+                "Opus delivery-efficiency rules:",
+                "- Optimize for the simplest sufficient path to the user's actual goal.",
+                "- Treat Codex's plan as a proposal. Identify unnecessary abstractions, generalization, delegation, verification, or scope expansion.",
+                "- Separate must-have work from nice-to-have work and explicitly recommend what to omit or defer.",
+                "- Preserve correctness and material risk controls; do not trade them away merely to reduce effort.",
+                "- If a better approach exists, state it briefly without silently widening or transforming the task.",
+                "- Prefer a concrete next action that advances the goal over a larger framework or speculative future-proofing.",
+            ]
+        )
+    elif packet.get("auditor_objective") == "direction_and_long_horizon_auditor":
+        lines.extend(
+            [
+                "",
+                "Fable direction rules:",
+                "- Emphasize project direction, strategic risks, sequencing, and long-horizon consequences.",
+                "- Challenge the current path only when the evidence supports a materially better direction.",
+            ]
+        )
     if packet.get("audit_kind") == "checkpoint":
         lines.extend(
             [
@@ -460,6 +596,33 @@ def packet_stats(packet: dict[str, Any], prompt: str) -> dict[str, Any]:
     }
 
 
+def claude_version_status(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
+    required = (2, 1, 219)
+    claude_bin = shutil.which(args.claude_bin) or args.claude_bin
+    result = run_cmd([claude_bin, "--version"], cwd, timeout_sec=10, max_chars=2_000)
+    output = "\n".join(str(result.get(key) or "") for key in ("stdout", "stderr"))
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", output)
+    if result.get("returncode") != 0 or not match:
+        return {
+            "ok": False,
+            "required": ".".join(map(str, required)),
+            "detected": "unknown",
+            "message": "Claude Code version could not be determined; Opus 5 requires Claude Code 2.1.219 or later.",
+        }
+    detected_tuple = tuple(int(match.group(index)) for index in range(1, 4))
+    detected = ".".join(map(str, detected_tuple))
+    return {
+        "ok": detected_tuple >= required,
+        "required": ".".join(map(str, required)),
+        "detected": detected,
+        "message": (
+            f"Claude Code {detected} supports Opus 5."
+            if detected_tuple >= required
+            else f"Claude Code {detected} is too old for Opus 5; update to 2.1.219 or later."
+        ),
+    }
+
+
 def preflight_checks(packet: dict[str, Any], prompt: str, args: argparse.Namespace) -> dict[str, Any]:
     stats = packet_stats(packet, prompt)
     issues: list[str] = []
@@ -470,6 +633,19 @@ def preflight_checks(packet: dict[str, Any], prompt: str, args: argparse.Namespa
     budget_usd = parse_usd(args.max_budget_usd)
     estimate = budget_estimate(stats, args)
     stats["budget_estimate"] = estimate
+    if is_fable_model(args.model) and not getattr(args, "allow_paid_fable", False):
+        warnings.append(
+            "Fable is metered. Live execution requires the per-run --allow-paid-fable flag "
+            "or -AllowPaidFable on the generated send-live.ps1 script."
+        )
+    if expected_primary_model(args.model) == "claude-opus-5" and (args.call or args.preflight):
+        version_status = claude_version_status(args, Path.cwd().resolve())
+        stats["claude_version"] = version_status
+        if not version_status["ok"]:
+            if args.call and args.live_execution == "auto" and not args.mock:
+                issues.append(version_status["message"])
+            else:
+                warnings.append(version_status["message"])
 
     if stats["estimated_prompt_tokens"] > args.max_live_prompt_tokens:
         issues.append(
@@ -562,8 +738,193 @@ def parse_usd(raw: Any) -> float:
         return 0.0
 
 
+def merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = json.loads(json.dumps(base))
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_config(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def resolve_config_path(cwd: Path, explicit: str | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env_path = env_with_legacy("FRONTIER_AUDITOR_CONFIG", "FABLE_AUDITOR_CONFIG")
+    if env_path and not explicit:
+        candidates.append(Path(env_path))
+    candidates.extend(
+        [
+            cwd / ".ai" / FRONTIER_AUDITOR_DIRNAME / "config.json",
+            cwd / ".ai" / LEGACY_AUDITOR_DIRNAME / "config.json",
+            Path(__file__).resolve().with_name(DEFAULT_CONFIG_FILENAME),
+        ]
+    )
+    for candidate in candidates:
+        resolved = candidate if candidate.is_absolute() else (cwd / candidate)
+        if resolved.is_file():
+            return resolved.resolve()
+    if explicit:
+        raise SystemExit(f"Auditor config file not found: {explicit}")
+    return None
+
+
+def load_auditor_config(cwd: Path, explicit: str | None = None) -> tuple[dict[str, Any], Path | None]:
+    path = resolve_config_path(cwd, explicit)
+    config = json.loads(json.dumps(DEFAULT_AUDITOR_CONFIG))
+    if path is None:
+        return config, None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Invalid auditor config {path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise SystemExit(f"Auditor config must be a JSON object: {path}")
+    return merge_config(config, loaded), path
+
+
+def apply_auditor_config(args: argparse.Namespace, argv: list[str], cwd: Path) -> None:
+    config, config_path = load_auditor_config(cwd, args.config)
+    profiles = config.get("profiles") if isinstance(config.get("profiles"), dict) else {}
+    explicit_profile = flag_present(argv, "--auditor-profile")
+    env_model = env_with_legacy("FRONTIER_AUDITOR_MODEL", "FABLE_AUDITOR_MODEL")
+    profile_name = args.auditor_profile or str(config.get("active_profile") or "opus5")
+    if env_model and not explicit_profile and not flag_present(argv, "--model"):
+        for candidate_name, candidate in profiles.items():
+            if isinstance(candidate, dict) and str(candidate.get("model") or "").lower() == env_model.lower():
+                profile_name = str(candidate_name)
+                break
+    profile = profiles.get(profile_name)
+    if not isinstance(profile, dict):
+        raise SystemExit(f"Unknown auditor profile {profile_name!r} in {config_path or 'built-in config'}")
+
+    if not flag_present(argv, "--model"):
+        args.model = str(profile.get("model") or "claude-opus-5") if explicit_profile else (env_model or str(profile.get("model") or "claude-opus-5"))
+    if not flag_present(argv, "--live-execution"):
+        args.live_execution = str(config.get("live_execution") or "manual")
+    if args.live_execution not in {"manual", "auto"}:
+        raise SystemExit("live_execution must be manual or auto")
+
+    conversation = config.get("conversation") if isinstance(config.get("conversation"), dict) else {}
+    args.conversation_enabled = bool(conversation.get("enabled", True))
+    args.conversation_max_turns = int(conversation.get("max_turns", 24))
+    args.conversation_max_user_chars = int(conversation.get("max_user_chars", 48_000))
+    args.conversation_max_assistant_chars = int(conversation.get("max_assistant_chars", 16_000))
+    args.conversation_assistant_chars_per_turn = int(conversation.get("assistant_chars_per_turn", 1_200))
+    args.auditor_profile = profile_name
+    args.auditor_profile_settings = profile
+    args.auditor_config = config
+    args.auditor_config_path = str(config_path) if config_path else "built-in"
+    args.profile_depth_defaults = profile.get("depth_overrides") if isinstance(profile.get("depth_overrides"), dict) else {}
+
+
+def read_conversation_history(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
+    if not getattr(args, "conversation_enabled", True):
+        return {"enabled": False, "turns": [], "turn_count": 0}
+    raw: Any = None
+    source = "none"
+    if args.conversation_json:
+        source = "inline-json"
+        try:
+            raw = json.loads(args.conversation_json)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"Invalid --conversation-json: {exc}") from exc
+    elif args.conversation_file:
+        source_path = Path(args.conversation_file)
+        if not source_path.is_absolute():
+            source_path = cwd / source_path
+        source_path = source_path.resolve()
+        try:
+            source_path.relative_to(cwd.resolve())
+        except ValueError as exc:
+            raise SystemExit("--conversation-file must stay inside the current workspace") from exc
+        try:
+            raw = json.loads(source_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"Invalid conversation file {source_path}: {exc}") from exc
+        source = str(source_path)
+    if raw is None:
+        return {"enabled": True, "source": source, "turns": [], "turn_count": 0}
+    turns = raw.get("turns") if isinstance(raw, dict) else raw
+    if not isinstance(turns, list):
+        raise SystemExit("Conversation history must be an array or an object with a turns array")
+
+    selected = [turn for turn in turns if isinstance(turn, dict)][-max(1, args.conversation_max_turns) :]
+    normalized_reversed: list[dict[str, Any]] = []
+    user_remaining = max(0, args.conversation_max_user_chars)
+    assistant_remaining = max(0, args.conversation_max_assistant_chars)
+    omitted = max(0, len(turns) - len(selected))
+    for turn in reversed(selected):
+        role = str(turn.get("role") or "").strip().lower()
+        if role not in {"user", "assistant"}:
+            omitted += 1
+            continue
+        content = str(turn.get("content") or "")
+        item: dict[str, Any] = {"role": role}
+        if turn.get("timestamp"):
+            item["timestamp"] = str(turn.get("timestamp"))
+        if role == "user":
+            if user_remaining <= 0:
+                omitted += 1
+                continue
+            kept = cap_text(content, user_remaining, "user prompt")
+            user_remaining -= len(kept)
+            item["content"] = kept
+            item["representation"] = "full_prompt"
+        else:
+            if assistant_remaining <= 0:
+                omitted += 1
+                continue
+            summary = str(turn.get("summary") or content)
+            turn_cap = min(assistant_remaining, max(1, args.conversation_assistant_chars_per_turn))
+            kept = cap_text(summary, turn_cap, "Codex response summary")
+            assistant_remaining -= len(kept)
+            item["content"] = kept
+            item["representation"] = "summary"
+        normalized_reversed.append(item)
+    normalized = list(reversed(normalized_reversed))
+    return {
+        "enabled": True,
+        "source": source,
+        "turns": normalized,
+        "turn_count": len(normalized),
+        "omitted_turns": omitted,
+        "user_chars": sum(len(item.get("content", "")) for item in normalized if item.get("role") == "user"),
+        "assistant_summary_chars": sum(
+            len(item.get("content", "")) for item in normalized if item.get("role") == "assistant"
+        ),
+        "policy": "User prompts are retained in full within the total cap; Codex responses use caller summaries or bounded excerpts.",
+    }
+
+
+def cap_conversation_context(context: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    turns = list(context.get("turns") or [])
+    removed = 0
+    while len(json.dumps(turns, ensure_ascii=False)) > max_chars and len(turns) > 1:
+        turns.pop(0)
+        removed += 1
+    if turns and len(json.dumps(turns, ensure_ascii=False)) > max_chars:
+        item = dict(turns[0])
+        item["content"] = cap_text(str(item.get("content") or ""), max(1, max_chars // 2), "conversation turn")
+        turns[0] = item
+    result = dict(context)
+    result["turns"] = turns
+    result["turn_count"] = len(turns)
+    result["omitted_turns"] = int(result.get("omitted_turns") or 0) + removed
+    result["packet_char_cap"] = max_chars
+    result["user_chars"] = sum(len(item.get("content", "")) for item in turns if item.get("role") == "user")
+    result["assistant_summary_chars"] = sum(
+        len(item.get("content", "")) for item in turns if item.get("role") == "assistant"
+    )
+    return result
+
+
 def project_policy_path(cwd: Path) -> Path:
-    return cwd / ".ai" / "fable-auditor" / "project-policy.json"
+    current = cwd / ".ai" / FRONTIER_AUDITOR_DIRNAME / "project-policy.json"
+    legacy = cwd / ".ai" / LEGACY_AUDITOR_DIRNAME / "project-policy.json"
+    return legacy if legacy.is_file() and not current.is_file() else current
 
 
 def load_project_policy(cwd: Path) -> dict[str, Any] | None:
@@ -624,7 +985,11 @@ def default_audit_depth(args: argparse.Namespace) -> str:
 
 def apply_audit_depth(args: argparse.Namespace, argv: list[str]) -> None:
     args.audit_depth = default_audit_depth(args)
-    defaults = AUDIT_DEPTH_DEFAULTS[args.audit_depth]
+    defaults = dict(AUDIT_DEPTH_DEFAULTS[args.audit_depth])
+    profile_depths = getattr(args, "profile_depth_defaults", {})
+    profile_defaults = profile_depths.get(args.audit_depth) if isinstance(profile_depths, dict) else None
+    if isinstance(profile_defaults, dict):
+        defaults.update(profile_defaults)
     if not flag_present(argv, "--max-input-chars"):
         args.max_input_chars = defaults["max_input_chars"]
     if not flag_present(argv, "--max-diff-chars"):
@@ -661,6 +1026,29 @@ def recommended_budget_for_depth(audit_depth: str) -> float:
     return parse_usd(defaults["max_budget_usd"])
 
 
+def model_pricing(args: argparse.Namespace) -> tuple[float, float]:
+    restored = getattr(args, "restored_model_pricing", None)
+    if (
+        isinstance(restored, tuple)
+        and len(restored) == 2
+        and parse_usd(restored[0]) > 0
+        and parse_usd(restored[1]) > 0
+    ):
+        return parse_usd(restored[0]), parse_usd(restored[1])
+    model = str(getattr(args, "model", "")).lower()
+    if "fable" in model:
+        return 10.0, 50.0
+    if "opus" in model:
+        return 5.0, 25.0
+    profile = getattr(args, "auditor_profile_settings", {})
+    if isinstance(profile, dict):
+        input_rate = parse_usd(profile.get("input_usd_per_mtok"))
+        output_rate = parse_usd(profile.get("output_usd_per_mtok"))
+        if input_rate > 0 and output_rate > 0:
+            return input_rate, output_rate
+    return 5.0, 25.0
+
+
 def default_reserved_output_tokens(audit_depth: str, output_profile: str) -> int:
     expected = EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(audit_depth, 2_500)
     if output_profile == "compact":
@@ -668,18 +1056,36 @@ def default_reserved_output_tokens(audit_depth: str, output_profile: str) -> int
     return expected
 
 
+def depth_budget_floor(args: argparse.Namespace) -> float:
+    restored = parse_usd(getattr(args, "restored_budget_floor_usd", 0))
+    if restored > 0:
+        return restored
+    profile_depths = getattr(args, "profile_depth_defaults", {})
+    profile_depth = profile_depths.get(args.audit_depth) if isinstance(profile_depths, dict) else None
+    profile_budget = parse_usd(profile_depth.get("max_budget_usd")) if isinstance(profile_depth, dict) else 0.0
+    if profile_budget > 0:
+        return profile_budget
+    return recommended_budget_for_depth(args.audit_depth)
+
+
 def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     prompt_tokens = int(stats.get("estimated_prompt_tokens") or 0)
-    expected_output_tokens = EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500)
+    expected_output_tokens = int(
+        getattr(args, "restored_expected_output_tokens", None)
+        or EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500)
+    )
     reserved_output_tokens = int(
         getattr(args, "reserved_output_tokens", None)
         or default_reserved_output_tokens(args.audit_depth, getattr(args, "output_profile", "compact"))
     )
-    depth_budget = recommended_budget_for_depth(args.audit_depth)
-    # Fable live cost is usually output dominated. These coefficients are a
-    # conservative operational estimate, not a pricing contract.
-    minimum = 0.05 + prompt_tokens * 0.000010 + reserved_output_tokens * 0.000055
-    scaled_budget = 0.08 + prompt_tokens * 0.000015 + reserved_output_tokens * 0.000075
+    depth_budget = depth_budget_floor(args)
+    input_rate, output_rate = model_pricing(args)
+    raw_minimum = (prompt_tokens * input_rate + reserved_output_tokens * output_rate) / 1_000_000
+    raw_expected = (prompt_tokens * input_rate + expected_output_tokens * output_rate) / 1_000_000
+    # Claude Code may use a small auxiliary model and structured-output retries.
+    # Reserve a fixed floor plus headroom around the public per-token prices.
+    minimum = 0.03 + raw_minimum * 1.20
+    scaled_budget = 0.05 + raw_expected * 1.55
     recommended = max(depth_budget, scaled_budget)
     minimum = max(DEFAULT_OPUS_FABLE_MIN_BUDGET_USD, minimum)
     max_budget = parse_usd(getattr(args, "max_budget_usd", 0))
@@ -692,6 +1098,7 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
     else:
         budget_status = "ok"
     return {
+        "budget_estimator_version": 2,
         "estimated_min_budget_usd": round(minimum, 3),
         "recommended_budget_usd": round(recommended, 3),
         "expected_output_tokens": expected_output_tokens,
@@ -699,23 +1106,57 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
         "estimated_total_tokens_with_reserve": prompt_tokens + reserved_output_tokens,
         "max_budget_usd": round(max_budget, 3),
         "budget_status": budget_status,
+        "input_usd_per_mtok": input_rate,
+        "output_usd_per_mtok": output_rate,
     }
 
 
-def budget_reserve_insufficient(stats: dict[str, Any], args: argparse.Namespace) -> bool:
+def budget_gate_reason(stats: dict[str, Any], args: argparse.Namespace) -> str:
     model_lower = str(args.model).lower()
     if "opus" not in model_lower and "fable" not in model_lower:
-        return False
+        return ""
     if getattr(args, "allow_budget_risk", False):
-        return False
+        return ""
     estimate = stats.get("budget_estimate") or {}
-    return estimate.get("budget_status") == "insufficient"
+    if estimate.get("budget_status") == "insufficient":
+        return "budget_reserve_insufficient"
+    if args.audit_depth in {"deep", "max"} and estimate.get("budget_status") == "below_recommended":
+        return "budget_below_recommended"
+    return ""
+
+
+def budget_gate_message(reason: str, stats: dict[str, Any], args: argparse.Namespace) -> str:
+    estimate = stats.get("budget_estimate") or {}
+    if reason == "budget_below_recommended":
+        threshold = estimate.get("recommended_budget_usd", 0)
+        label = f"recommended {args.audit_depth} depth budget"
+    else:
+        threshold = estimate.get("estimated_min_budget_usd", 0)
+        label = "reserved-output minimum"
+    return (
+        f"Max budget {format_usd(args.max_budget_usd)} is below the {label} "
+        f"({format_usd(args.max_budget_usd)} < {format_usd(threshold)})."
+    )
+
+
+def budget_reserve_insufficient(stats: dict[str, Any], args: argparse.Namespace) -> bool:
+    return bool(budget_gate_reason(stats, args))
+
+
+def is_fable_model(model: str) -> bool:
+    return expected_primary_model(model) == "claude-fable-5"
+
+
+def paid_fable_opt_in_required(args: argparse.Namespace) -> bool:
+    return is_fable_model(args.model) and not bool(getattr(args, "allow_paid_fable", False))
 
 
 def expected_primary_model(model: str) -> str:
     normalized = str(model or "").strip().lower()
     if normalized.startswith("claude-fable-5"):
         return "claude-fable-5"
+    if normalized.startswith("claude-opus-5"):
+        return "claude-opus-5"
     if normalized.startswith("claude-opus-4-8"):
         return "claude-opus-4-8"
     return EXPECTED_PRIMARY_MODELS.get(normalized, str(model or "").strip())
@@ -975,6 +1416,10 @@ def has_structured_output_failure(run_result: dict[str, Any]) -> bool:
     return not isinstance(run_result.get("auditor_json"), dict)
 
 
+def model_fallback_is_failure(telemetry: Any) -> bool:
+    return isinstance(telemetry, dict) and telemetry.get("fallback_status") in {"fallback", "mixed"}
+
+
 def format_usd(value: Any) -> str:
     parsed = parse_usd(value)
     if parsed <= 0:
@@ -989,7 +1434,7 @@ def fallback_analysis_text(telemetry: dict[str, Any]) -> str:
     fallback_models = telemetry.get("fallback_models", [])
     auxiliary = telemetry.get("auxiliary_models", [])
     if status == "none":
-        return f"Fable/primary model used as expected: {expected}. Auxiliary models are not counted as fallback: {', '.join(auxiliary) or 'none'}."
+        return f"Configured primary model used as expected: {expected}. Auxiliary models are not counted as fallback: {', '.join(auxiliary) or 'none'}."
     if status == "fallback":
         return f"Expected {expected}, but only fallback primary model(s) appeared: {', '.join(fallback_models or actual) or 'unknown'}."
     if status == "mixed":
@@ -1002,11 +1447,14 @@ def packet_summary_markdown(packet: dict[str, Any], stats: dict[str, Any]) -> li
     git_omitted = isinstance(git_section, dict) and git_section.get("omitted") is True
     included_files = packet.get("included_files", [])
     notes = packet.get("notes") or ""
+    conversation = packet.get("conversation_context") if isinstance(packet.get("conversation_context"), dict) else {}
     lines = [
         "| Field | Value |",
         "| --- | --- |",
         f"| Goal | {packet.get('goal', '')} |",
         f"| Goal ID | {packet.get('goal_id', '')} |",
+        f"| Auditor profile | {packet.get('auditor_profile', 'custom')} |",
+        f"| Conversation turns | {conversation.get('turn_count', 0)} included / {conversation.get('omitted_turns', 0)} omitted |",
         f"| Preset | {packet.get('preset', 'custom')} |",
         f"| Audit kind | {packet.get('audit_kind', 'review')} |",
         f"| Audit depth | {packet.get('audit_depth', 'standard')} |",
@@ -1123,11 +1571,13 @@ def detect_terminal_reason(run_result: dict[str, Any] | None, args: argparse.Nam
         return "max_budget"
     if run_result.get("returncode") not in (None, 0):
         policy_text = f"{joined_errors}\n{run_result.get('stderr_excerpt', '')}".lower()
+        if any(marker in policy_text for marker in ("sandbox", "approval", "escalation", "external review")):
+            return "external_review_blocked"
         if any(marker in policy_text for marker in ("policy", "permission", "not allowed", "refus", "safety")):
             return "policy_blocked"
         return "claude_error"
     telemetry = run_result.get("model_telemetry") if isinstance(run_result, dict) else {}
-    if isinstance(telemetry, dict) and telemetry.get("fallback_status") in {"fallback", "mixed"}:
+    if model_fallback_is_failure(telemetry):
         return "fallback"
     if has_structured_output_failure(run_result):
         return "malformed_output"
@@ -1187,6 +1637,7 @@ def build_run_summary(
         "run_dir": str(run_dir),
         "report_path": str(report_path),
         "summary_path": str(summary_path),
+        **manual_handoff_info(run_dir, cwd, args),
         "packet_path": str(run_dir / "packet.json"),
         "prompt_path": str(run_dir / "prompt.md"),
         "created_at": packet.get("created_at"),
@@ -1197,6 +1648,11 @@ def build_run_summary(
         "audit_kind": packet.get("audit_kind", getattr(args, "audit_kind", "review")),
         "audit_depth": args.audit_depth,
         "context_profile": args.context_profile,
+        "auditor_profile": getattr(args, "auditor_profile", "custom"),
+        "auditor_config_path": getattr(args, "auditor_config_path", "built-in"),
+        "live_execution": getattr(args, "live_execution", "manual"),
+        "conversation_turns": (packet.get("conversation_context") or {}).get("turn_count", 0),
+        "conversation_omitted_turns": (packet.get("conversation_context") or {}).get("omitted_turns", 0),
         "approval_mode": args.approval_mode,
         "output_profile": args.output_profile,
         "requested_model": telemetry.get("requested_model", args.model),
@@ -1207,6 +1663,7 @@ def build_run_summary(
         "total_cost_usd": telemetry.get("total_cost_usd", 0),
         "prompt_tokens_estimated": stats.get("estimated_prompt_tokens"),
         "budget_estimate": stats.get("budget_estimate", {}),
+        "claude_version": stats.get("claude_version", {}),
         "reserved_output_tokens": (stats.get("budget_estimate") or {}).get("reserved_output_tokens"),
         "output_tokens": telemetry.get("output_tokens", 0),
         "verdict": extract_verdict(run_result),
@@ -1228,6 +1685,8 @@ def build_run_summary(
         "history_gate": stats.get("history_gate", {}),
         "project_policy_path": str(project_policy_path(cwd)),
         "project_policy_approved": bool(policy),
+        "paid_fable_opt_in_required": is_fable_model(args.model),
+        "paid_fable_opt_in_granted": bool(getattr(args, "allow_paid_fable", False)),
     }
     partial_md = run_dir / "partial_output.md"
     partial_json = run_dir / "partial_output.json"
@@ -1302,6 +1761,9 @@ def live_history_gate(cwd: Path, packet: dict[str, Any], stats: dict[str, Any], 
         if str(row.get("goal_id") or safe_slug(str(row.get("goal") or "audit"))) == goal_id and is_live_history_row(row)
     ]
     total_cost = sum(parse_usd(row.get("total_cost_usd")) for row in goal_rows)
+    requested_budget = parse_usd(getattr(args, "max_budget_usd", 0))
+    remaining_cost_budget = max(0.0, max_cost - total_cost) if max_cost > 0 else 0.0
+    projected_max_cost = total_cost + requested_budget
     duplicate: dict[str, Any] | None = None
     if not getattr(args, "allow_repeat_packet", False) and packet_hash:
         for row in goal_rows:
@@ -1326,6 +1788,12 @@ def live_history_gate(cwd: Path, packet: dict[str, Any], stats: dict[str, Any], 
         issues.append(
             f"Live cost cap reached for goal_id={goal_id}: {format_usd(total_cost)} spent, max {format_usd(max_cost)}."
         )
+    elif max_cost > 0 and requested_budget > remaining_cost_budget + 1e-9:
+        terminal_reason = terminal_reason or "call_cap_exceeded"
+        issues.append(
+            f"Requested live budget would exceed the goal cost cap for goal_id={goal_id}: "
+            f"{format_usd(total_cost)} spent + {format_usd(requested_budget)} requested > {format_usd(max_cost)} max."
+        )
     if goal_rows:
         warnings.append(
             f"History for goal_id={goal_id}: {len(goal_rows)} prior live attempt(s), {format_usd(total_cost)} spent."
@@ -1336,6 +1804,9 @@ def live_history_gate(cwd: Path, packet: dict[str, Any], stats: dict[str, Any], 
         "goal_id": goal_id,
         "live_calls_for_goal": len(goal_rows),
         "live_cost_for_goal_usd": round(total_cost, 6),
+        "requested_budget_usd": round(requested_budget, 6),
+        "remaining_cost_budget_usd": round(remaining_cost_budget, 6) if max_cost > 0 else None,
+        "projected_max_cost_usd": round(projected_max_cost, 6),
         "max_live_calls_per_goal": max_calls,
         "max_live_cost_per_goal_usd": max_cost,
         "duplicate_packet": bool(duplicate),
@@ -1360,7 +1831,7 @@ def finalize_run_artifacts(
     partial_text = partial_output_excerpt(run_dir, run_result)
     if partial_text:
         (run_dir / "partial_output.md").write_text(
-            "# Partial Fable Output\n\n```text\n" + partial_text + "\n```\n",
+            "# Partial Auditor Output\n\n```text\n" + partial_text + "\n```\n",
             encoding="utf-8",
         )
         write_json(
@@ -1423,11 +1894,48 @@ def latest_report_summary(cwd: Path) -> dict[str, Any]:
                 continue
             if isinstance(data, dict):
                 latest = data
-    return latest or {"terminal_reason": "not_found", "message": "No Fable auditor report found."}
+    return latest or {"terminal_reason": "not_found", "message": "No auditor report found."}
 
 
 def emit_json_summary(summary: dict[str, Any]) -> None:
     print("JSON_SUMMARY: " + json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
+
+
+def shell_quote_single(text: Any) -> str:
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def manual_handoff_info(run_dir: Path, cwd: Path, args: argparse.Namespace) -> dict[str, Any]:
+    send_live_script = run_dir / "send-live.ps1"
+    try:
+        relative_script = str(send_live_script.relative_to(cwd))
+    except ValueError:
+        relative_script = str(send_live_script)
+    budget = str(getattr(args, "max_budget_usd", "0.08"))
+    model = str(getattr(args, "model", "fable"))
+    command = (
+        f"& {shell_quote_single(relative_script)} "
+        f"-Model {shell_quote_single(model)} "
+        f"-Budget {shell_quote_single(budget)}"
+    )
+    paid_fable = is_fable_model(model)
+    note = (
+        "Run send-live.ps1 from a trusted local terminal or Claude Code session "
+        "when Codex sandbox escalation blocks live calls."
+    )
+    if paid_fable:
+        note += (
+            " Fable is metered: add -AllowPaidFable only when this individual live run "
+            "is intentionally approved. Project live-send approval does not grant this opt-in."
+        )
+    return {
+        "send_live_script": str(send_live_script),
+        "send_live_command": command,
+        "manual_handoff_supported": True,
+        "manual_handoff_note": note,
+        "paid_fable_opt_in_required": paid_fable,
+        "paid_fable_opt_in_granted": bool(getattr(args, "allow_paid_fable", False)),
+    }
 
 
 def write_report(
@@ -1456,8 +1964,9 @@ def write_report(
     duration = (run_result or {}).get("duration_sec", "n/a")
     if isinstance(duration, (int, float)):
         duration = f"{duration:.2f}s"
+    handoff = manual_handoff_info(run_dir, Path.cwd().resolve(), args)
     lines = [
-        "# Fable Auditor Report",
+        "# Frontier Auditor Report",
         "",
         "| Field | Value |",
         "| --- | --- |",
@@ -1467,6 +1976,11 @@ def write_report(
         f"| Audit kind | {getattr(args, 'audit_kind', 'review')} |",
         f"| Audit depth | {getattr(args, 'audit_depth', 'standard')} |",
         f"| Context profile | {getattr(args, 'context_profile', 'full')} |",
+        f"| Auditor profile | {getattr(args, 'auditor_profile', 'custom')} |",
+        f"| Config | {getattr(args, 'auditor_config_path', 'built-in')} |",
+        f"| Live execution | {getattr(args, 'live_execution', 'manual')} |",
+        f"| Paid Fable opt-in required | {is_fable_model(args.model)} |",
+        f"| Paid Fable opt-in granted | {bool(getattr(args, 'allow_paid_fable', False))} |",
         f"| Approval mode | {getattr(args, 'approval_mode', 'single')} |",
         f"| Fallback status | {telemetry.get('fallback_status', 'unknown')} |",
         f"| Requested model | {telemetry.get('requested_model', args.model)} |",
@@ -1479,6 +1993,7 @@ def write_report(
         f"| Recommended budget | {format_usd((stats.get('budget_estimate') or {}).get('recommended_budget_usd', 0))} |",
         f"| Budget status | {(stats.get('budget_estimate') or {}).get('budget_status', 'unknown')} |",
         f"| Reserved output tokens | {(stats.get('budget_estimate') or {}).get('reserved_output_tokens', 0)} |",
+        f"| Claude Code version | {(stats.get('claude_version') or {}).get('detected', 'not checked')} |",
         f"| Prompt SHA-256 | {stats.get('prompt_sha256', '')} |",
         f"| Created at | {packet.get('created_at', '')} |",
         f"| Duration | {duration} |",
@@ -1497,7 +2012,7 @@ def write_report(
         cap_text(prompt, 1_200, "prompt excerpt"),
         "```",
         "",
-        "## Fable Output",
+        "## Auditor Output",
         "",
         *auditor_output_markdown(run_result),
         "",
@@ -1527,6 +2042,18 @@ def write_report(
         "- [claude_stderr.txt](claude_stderr.txt)",
         "- [partial_output.md](partial_output.md)",
         "- [partial_output.json](partial_output.json)",
+        "",
+        "## Manual Live Handoff",
+        "",
+        "If Codex sandbox or approval review blocks a live call, run the generated script from a trusted local terminal.",
+        "",
+        "```powershell",
+        handoff["send_live_command"],
+        "```",
+        "",
+        f"- Script: [send-live.ps1](send-live.ps1)",
+        f"- Absolute script path: `{handoff['send_live_script']}`",
+        "- After it completes, give Codex the updated `report.md` or `summary.json` path.",
     ]
     (run_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1574,7 +2101,7 @@ def append_history_index(
 def summarize_history(cwd: Path) -> str:
     index_path = cwd / ".ai" / "audits" / "index.jsonl"
     if not index_path.is_file():
-        return "# Fable Audit History\n\nNo audit history found.\n"
+        return "# Frontier Audit History\n\nNo audit history found.\n"
 
     rows: list[dict[str, Any]] = []
     for line in index_path.read_text(encoding="utf-8").splitlines():
@@ -1587,6 +2114,11 @@ def summarize_history(cwd: Path) -> str:
         if isinstance(parsed, dict):
             rows.append(parsed)
 
+    unique_run_keys = {
+        str(row.get("run_dir") or row.get("report_path") or f"entry-{index}")
+        for index, row in enumerate(rows)
+    }
+    live_rows = [row for row in rows if is_live_history_row(row)]
     fable_rows = [
         row
         for row in rows
@@ -1594,13 +2126,21 @@ def summarize_history(cwd: Path) -> str:
         or "fable" in str(row.get("requested_model", "")).lower()
     ]
     fallback_rows = [row for row in fable_rows if row.get("fallback_status") in {"fallback", "mixed"}]
+    opus_rows = [
+        row
+        for row in rows
+        if row.get("expected_primary_model") == "claude-opus-5"
+        or "opus" in str(row.get("requested_model", "")).lower()
+    ]
     opus_fallback_rows = [
         row
         for row in fallback_rows
-        if any("claude-opus-4-8" in str(model) for model in row.get("actual_models", []))
+        if any("claude-opus-" in str(model) for model in row.get("actual_models", []))
     ]
     costs = [parse_usd(row.get("total_cost_usd")) for row in fable_rows if parse_usd(row.get("total_cost_usd")) > 0]
     avg_cost = sum(costs) / len(costs) if costs else 0.0
+    opus_costs = [parse_usd(row.get("total_cost_usd")) for row in opus_rows if parse_usd(row.get("total_cost_usd")) > 0]
+    avg_opus_cost = sum(opus_costs) / len(opus_costs) if opus_costs else 0.0
     opus_rate = (len(opus_fallback_rows) / len(fable_rows) * 100) if fable_rows else 0.0
 
     by_preset: dict[str, dict[str, int]] = {}
@@ -1612,9 +2152,13 @@ def summarize_history(cwd: Path) -> str:
         by_preset[preset][status] = by_preset[preset].get(status, 0) + 1
 
     lines = [
-        "# Fable Audit History",
+        "# Frontier Audit History",
         "",
-        f"- Total recorded live runs: {len(rows)}",
+        f"- Recorded entries: {len(rows)}",
+        f"- Unique run directories: {len(unique_run_keys)}",
+        f"- Live attempts: {len(live_rows)}",
+        f"- Opus 5 requested runs: {len(opus_rows)}",
+        f"- Average Opus 5 run cost: {format_usd(avg_opus_cost)}",
         f"- Fable requested runs: {len(fable_rows)}",
         f"- Fable fallback/mixed runs: {len(fallback_rows)}",
         f"- Opus fallback count: {len(opus_fallback_rows)}",
@@ -1634,6 +2178,43 @@ def summarize_history(cwd: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def history_summary_result(cwd: Path) -> dict[str, Any]:
+    index_path = cwd / ".ai" / "audits" / "index.jsonl"
+    rows = read_jsonl(index_path)
+    unique_run_keys = {
+        str(row.get("run_dir") or row.get("report_path") or f"entry-{index}")
+        for index, row in enumerate(rows)
+    }
+    live_rows = [row for row in rows if is_live_history_row(row)]
+    fable_rows = [
+        row
+        for row in rows
+        if row.get("expected_primary_model") == "claude-fable-5"
+        or "fable" in str(row.get("requested_model", "")).lower()
+    ]
+    opus_rows = [
+        row
+        for row in rows
+        if row.get("expected_primary_model") == "claude-opus-5"
+        or "opus" in str(row.get("requested_model", "")).lower()
+    ]
+    fallback_rows = [row for row in fable_rows if row.get("fallback_status") in {"fallback", "mixed"}]
+    return {
+        "summary_version": 1,
+        "cwd": str(cwd),
+        "history_path": str(index_path),
+        "terminal_reason": "history_summary",
+        "recorded_entries": len(rows),
+        "unique_runs": len(unique_run_keys),
+        "live_attempts": len(live_rows),
+        "recorded_runs": len(rows),
+        "fable_requested_runs": len(fable_rows),
+        "opus5_requested_runs": len(opus_rows),
+        "fable_fallback_or_mixed_runs": len(fallback_rows),
+        "markdown": summarize_history(cwd),
+    }
+
+
 def write_send_script(
     run_dir: Path,
     cwd: Path,
@@ -1643,6 +2224,19 @@ def write_send_script(
     context_profile: str = "full",
     approval_mode: str = "single",
     max_live_prompt_tokens: int = 1_000,
+    model: str = "claude-opus-5",
+    budget: str = "0.12",
+    timeout_sec: int = 120,
+    reserved_output_tokens: int | None = None,
+    max_live_calls_per_goal: int = 3,
+    max_live_cost_per_goal_usd: str = "6.00",
+    allow_repeat_packet: bool = False,
+    allow_budget_risk: bool = False,
+    decision_question: str = "",
+    decision_options: list[str] | None = None,
+    preferred_option: str = "",
+    checkpoint_state: str = "",
+    evidence_anchors: list[str] | None = None,
 ) -> None:
     resolved_run_dir = run_dir.resolve()
     resolved_cwd = cwd.resolve()
@@ -1651,7 +2245,10 @@ def write_send_script(
     except ValueError:
         run_dir_arg = str(resolved_run_dir)
     project_root = str(resolved_cwd).replace("'", "''")
-    bridge_ps1 = str(Path(__file__).resolve().with_name("fable_audit.ps1")).replace("'", "''")
+    bridge_path = Path(__file__).resolve().with_name("frontier_audit.ps1")
+    if not bridge_path.is_file():
+        bridge_path = Path(__file__).resolve().with_name("fable_audit.ps1")
+    bridge_ps1 = str(bridge_path).replace("'", "''")
     bridge_py = str(Path(__file__).resolve()).replace("'", "''")
     run_dir_arg = run_dir_arg.replace("'", "''")
     profile = output_profile.replace("'", "''")
@@ -1659,50 +2256,79 @@ def write_send_script(
     depth = audit_depth.replace("'", "''")
     context = context_profile.replace("'", "''")
     approval = approval_mode.replace("'", "''")
+    default_model = model.replace("'", "''")
+    default_budget = str(budget).replace("'", "''")
+    common_args = [
+        "  '--from-run-dir', $RunDir,",
+        "  '--model', $Model,",
+        "  '--output-profile', $OutputProfile,",
+        "  '--audit-kind', $AuditKind,",
+        "  '--audit-depth', $AuditDepth,",
+        "  '--context-profile', $ContextProfile,",
+        "  '--approval-mode', $ApprovalMode,",
+        "  '--live-execution', 'auto',",
+        "  '--max-budget-usd', $Budget,",
+        f"  '--timeout-sec', '{int(timeout_sec)}',",
+        "  '--max-live-prompt-tokens', $MaxLivePromptTokens,",
+        f"  '--max-live-calls-per-goal', {shell_quote_single(max_live_calls_per_goal)},",
+        f"  '--max-live-cost-per-goal-usd', {shell_quote_single(max_live_cost_per_goal_usd)},",
+    ]
+    if reserved_output_tokens is not None:
+        common_args.append(f"  '--reserved-output-tokens', {shell_quote_single(reserved_output_tokens)},")
+    if decision_question:
+        common_args.append(f"  '--decision-question', {shell_quote_single(decision_question)},")
+    for option in decision_options or []:
+        common_args.append(f"  '--decision-option', {shell_quote_single(option)},")
+    if preferred_option:
+        common_args.append(f"  '--preferred-option', {shell_quote_single(preferred_option)},")
+    if checkpoint_state:
+        common_args.append(f"  '--checkpoint-state', {shell_quote_single(checkpoint_state)},")
+    for anchor in evidence_anchors or []:
+        common_args.append(f"  '--evidence-anchor', {shell_quote_single(anchor)},")
+    if allow_repeat_packet:
+        common_args.append("  '--allow-repeat-packet',")
+    if allow_budget_risk:
+        common_args.append("  '--allow-budget-risk',")
+    common_args.extend(["  '--allow-external-send',", "  '--call'"])
     script = "\n".join(
         [
-            f'param([string] $Model = "opus", [string] $Budget = "0.08", [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens})',
+            f'param([string] $Model = "{default_model}", [string] $Budget = "{default_budget}", [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens}, [switch] $AllowPaidFable)',
             "$ErrorActionPreference = \"Stop\"",
             f"$ProjectRoot = '{project_root}'",
             f"$BridgePs1 = '{bridge_ps1}'",
             f"$BridgePy = '{bridge_py}'",
             f"$RunDir = '{run_dir_arg}'",
+            "$ExitCode = 0",
             "$CommonArgs = @(",
-            "  '--from-run-dir', $RunDir,",
-            "  '--model', $Model,",
-            "  '--output-profile', $OutputProfile,",
-            "  '--audit-kind', $AuditKind,",
-            "  '--audit-depth', $AuditDepth,",
-            "  '--context-profile', $ContextProfile,",
-            "  '--approval-mode', $ApprovalMode,",
-            "  '--max-budget-usd', $Budget,",
-            "  '--timeout-sec', '120',",
-            "  '--max-live-prompt-tokens', $MaxLivePromptTokens,",
-            "  '--allow-external-send',",
-            "  '--call'",
+            *common_args,
             ")",
+            "if ($AllowPaidFable) { $CommonArgs += '--allow-paid-fable' }",
             "Push-Location $ProjectRoot",
             "try {",
             "  if (Test-Path -LiteralPath $BridgePs1) {",
             "    & $BridgePs1 @CommonArgs",
+            "    $ExitCode = $LASTEXITCODE",
             "  } else {",
-            "    $Python = $env:FABLE_AUDITOR_PYTHON",
+            "    $Python = $env:FRONTIER_AUDITOR_PYTHON",
+            "    if (-not $Python) { $Python = $env:FABLE_AUDITOR_PYTHON }",
             "    if (-not $Python) {",
             "      $PythonCommand = Get-Command python -ErrorAction SilentlyContinue",
             "      if (-not $PythonCommand) { $PythonCommand = Get-Command python3 -ErrorAction SilentlyContinue }",
             "      if (-not $PythonCommand) { $PythonCommand = Get-Command py -ErrorAction SilentlyContinue }",
-            "      if (-not $PythonCommand) { throw 'Python executable not found. Set FABLE_AUDITOR_PYTHON.' }",
+            "      if (-not $PythonCommand) { throw 'Python executable not found. Set FRONTIER_AUDITOR_PYTHON.' }",
             "      $Python = $PythonCommand.Source",
             "    }",
             "    & $Python $BridgePy @CommonArgs",
+            "    $ExitCode = $LASTEXITCODE",
             "  }",
             "} finally {",
             "  Pop-Location",
             "}",
+            "exit $ExitCode",
             "",
         ]
     )
-    (run_dir / "send-live.ps1").write_text(script, encoding="utf-8")
+    (run_dir / "send-live.ps1").write_text(script, encoding="utf-8-sig")
 
 
 def terminate_tree(proc: subprocess.Popen[str]) -> None:
@@ -1729,9 +2355,9 @@ def run_claude(args: argparse.Namespace, prompt: str, run_dir: Path) -> dict[str
             "confidence": "medium",
             "summary": "Mock auditor response: the bridge generated a packet and parsed structured output without sending data externally.",
             "findings": [],
-            "missing_evidence": ["Run a live Claude/Fable audit only after explicit approval to send the packet externally."],
+            "missing_evidence": ["Run a live Claude audit only through the configured manual or approved automatic path."],
             "next_actions": ["Review packet.json for sensitive content before enabling --call without --mock."],
-            "cost_control_notes": ["Mock mode spent no Claude tokens.", "Keep future live packets diff-only and capped."],
+            "cost_control_notes": ["Mock mode spent no Claude tokens.", "Keep future live packets evidence-focused and capped."],
         }
         if args.audit_kind == "checkpoint":
             auditor.update(
@@ -1874,6 +2500,11 @@ def run_claude(args: argparse.Namespace, prompt: str, run_dir: Path) -> dict[str
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--config",
+        help="Auditor config JSON. Defaults to <cwd>/.ai/frontier-auditor/config.json, then legacy .ai/fable-auditor and bundled config.",
+    )
+    parser.add_argument("--auditor-profile", help="Profile name from the auditor config, such as opus5 or fable.")
+    parser.add_argument(
         "--preset",
         choices=["minimal", "checkpoint", "diff", "final"],
         help="Apply token-saving defaults for a common audit workflow.",
@@ -1881,10 +2512,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--goal", help="What Codex wants audited. Required unless --from-run-dir is used.")
     parser.add_argument(
         "--model",
-        default=os.environ.get("FABLE_AUDITOR_MODEL", "opus"),
-        help="Claude Code model alias or full model name. Use fable/claude-fable-5 later.",
+        help="Claude Code model alias or full model name. Overrides the selected auditor profile.",
     )
     parser.add_argument("--call", action="store_true", help="Actually call Claude Code.")
+    parser.add_argument(
+        "--live-execution",
+        choices=["manual", "auto"],
+        default="manual",
+        help="manual only prepares send-live.ps1; auto invokes Claude Code from this process.",
+    )
     parser.add_argument(
         "--allow-external-send",
         action="store_true",
@@ -1893,6 +2529,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--mock", action="store_true", help="Exercise output parsing without calling Claude Code.")
     parser.add_argument("--notes", default="", help="Extra compact context for the auditor.")
     parser.add_argument("--stdin-notes", action="store_true", help="Append stdin to notes.")
+    parser.add_argument("--conversation-file", help="JSON file containing user/assistant conversation turns.")
+    parser.add_argument("--conversation-json", help="Inline JSON containing user/assistant conversation turns.")
     parser.add_argument(
         "--audit-kind",
         choices=["review", "checkpoint"],
@@ -1918,16 +2556,30 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--max-input-chars", type=int, default=DEFAULT_MAX_INPUT_CHARS)
     parser.add_argument("--max-diff-chars", type=int, default=DEFAULT_MAX_DIFF_CHARS)
     parser.add_argument("--max-file-chars", type=int, default=DEFAULT_MAX_FILE_CHARS)
-    parser.add_argument("--max-budget-usd", default=os.environ.get("FABLE_AUDITOR_MAX_BUDGET_USD", "0.20"))
+    parser.add_argument(
+        "--max-budget-usd",
+        default=env_with_legacy("FRONTIER_AUDITOR_MAX_BUDGET_USD", "FABLE_AUDITOR_MAX_BUDGET_USD", "0.20"),
+    )
     parser.add_argument("--reserved-output-tokens", type=int, help="Output-token reserve used for Fable budget fit checks.")
     parser.add_argument("--allow-budget-risk", action="store_true", help="Allow live calls even when budget is below the reserved-output minimum.")
+    parser.add_argument(
+        "--allow-paid-fable",
+        action="store_true",
+        help="Permit this individual metered Fable live call. Never restored from project policy or run artifacts.",
+    )
     parser.add_argument("--max-live-calls-per-goal", type=int, default=3, help="Per-goal live call cap. Set 0 to disable.")
-    parser.add_argument("--max-live-cost-per-goal-usd", default="2.00", help="Per-goal cumulative live cost cap. Set 0 to disable.")
+    parser.add_argument("--max-live-cost-per-goal-usd", default="6.00", help="Per-goal cumulative live cost cap. Set 0 to disable.")
     parser.add_argument("--allow-repeat-packet", action="store_true", help="Allow resending the same packet_sha256 for the same goal_id.")
     parser.add_argument(
         "--max-live-prompt-tokens",
         type=int,
-        default=int(os.environ.get("FABLE_AUDITOR_MAX_LIVE_TOKENS", str(DEFAULT_MAX_LIVE_PROMPT_TOKENS))),
+        default=int(
+            env_with_legacy(
+                "FRONTIER_AUDITOR_MAX_LIVE_TOKENS",
+                "FABLE_AUDITOR_MAX_LIVE_TOKENS",
+                str(DEFAULT_MAX_LIVE_PROMPT_TOKENS),
+            )
+        ),
     )
     parser.add_argument("--timeout-sec", type=int, default=180)
     parser.add_argument("--claude-bin", default=os.environ.get("CLAUDE_BIN", "claude"))
@@ -1964,7 +2616,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Print a Markdown summary of .ai/audits/index.jsonl and exit.",
     )
     parser.add_argument("--approve-project-live-send", action="store_true", help="Persist project-level approval for Claude/Fable live audit sending.")
-    parser.add_argument("--require-project-approval", action="store_true", help="Require .ai/fable-auditor/project-policy.json before live calls.")
+    parser.add_argument(
+        "--require-project-approval",
+        action="store_true",
+        help="Require .ai/frontier-auditor/project-policy.json (or the legacy path) before live calls.",
+    )
     parser.add_argument("--emit-json-summary", action="store_true", help="Emit a final JSON_SUMMARY line for MCP/tool callers.")
     parser.add_argument("--latest-report", action="store_true", help="Print the latest known report summary for this cwd or global index.")
     parser.add_argument("--expect-prompt-sha256", help="Expected prompt.md SHA-256 when reusing a dry-run directory.")
@@ -1983,6 +2639,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         and not parsed.latest_report
     ):
         parser.error("--goal is required unless --from-run-dir is used")
+    apply_auditor_config(parsed, argv, Path.cwd().resolve())
     apply_preset(parsed, argv)
     apply_audit_depth(parsed, argv)
     apply_context_profile(parsed, argv)
@@ -2004,6 +2661,98 @@ def resolve_run_dir(cwd: Path, raw_path: str) -> Path:
     if not (run_dir / "packet.json").is_file() or not (run_dir / "prompt.md").is_file():
         raise SystemExit("--from-run-dir must contain packet.json and prompt.md")
     return run_dir
+
+
+def restore_args_from_run(
+    args: argparse.Namespace,
+    packet: dict[str, Any],
+    existing_stats: dict[str, Any] | None,
+    argv: list[str],
+) -> None:
+    profile_name = str(packet.get("auditor_profile") or "")
+    profiles = args.auditor_config.get("profiles") if isinstance(args.auditor_config.get("profiles"), dict) else {}
+    profile = profiles.get(profile_name)
+    if profile_name and isinstance(profile, dict) and not flag_present(argv, "--auditor-profile"):
+        args.auditor_profile = profile_name
+        args.auditor_profile_settings = profile
+        args.profile_depth_defaults = profile.get("depth_overrides") if isinstance(profile.get("depth_overrides"), dict) else {}
+
+    scalar_settings = (
+        ("--model", "model", packet.get("requested_model")),
+        ("--audit-kind", "audit_kind", packet.get("audit_kind")),
+        ("--audit-depth", "audit_depth", packet.get("audit_depth")),
+        ("--context-profile", "context_profile", packet.get("context_profile")),
+        ("--output-profile", "output_profile", packet.get("output_profile")),
+    )
+    for flag, attribute, value in scalar_settings:
+        if value not in (None, "") and not flag_present(argv, flag):
+            setattr(args, attribute, value)
+
+    if packet.get("goal") and not args.goal:
+        args.goal = str(packet.get("goal"))
+    if packet.get("goal_id") and not flag_present(argv, "--goal-id"):
+        args.goal_id = str(packet.get("goal_id"))
+
+    limits = packet.get("limits") if isinstance(packet.get("limits"), dict) else {}
+    limit_settings = (
+        ("--max-input-chars", "max_input_chars", limits.get("max_input_chars")),
+        ("--max-diff-chars", "max_diff_chars", limits.get("max_diff_chars")),
+        ("--max-file-chars", "max_file_chars", limits.get("max_file_chars")),
+        ("--max-live-prompt-tokens", "max_live_prompt_tokens", limits.get("max_live_prompt_tokens")),
+        ("--max-budget-usd", "max_budget_usd", limits.get("max_budget_usd")),
+        ("--reserved-output-tokens", "reserved_output_tokens", limits.get("reserved_output_tokens")),
+    )
+    for flag, attribute, value in limit_settings:
+        if value not in (None, "") and not flag_present(argv, flag):
+            setattr(args, attribute, value)
+
+    execution = packet.get("execution_policy") if isinstance(packet.get("execution_policy"), dict) else {}
+    restored_input_rate = parse_usd(execution.get("input_usd_per_mtok"))
+    restored_output_rate = parse_usd(execution.get("output_usd_per_mtok"))
+    if restored_input_rate > 0 and restored_output_rate > 0:
+        args.restored_model_pricing = (restored_input_rate, restored_output_rate)
+    if parse_usd(execution.get("expected_output_tokens")) > 0:
+        args.restored_expected_output_tokens = int(execution["expected_output_tokens"])
+    if parse_usd(execution.get("recommended_budget_floor_usd")) > 0:
+        args.restored_budget_floor_usd = parse_usd(execution["recommended_budget_floor_usd"])
+    old_history_gate = (existing_stats or {}).get("history_gate")
+    if not isinstance(old_history_gate, dict):
+        old_history_gate = {}
+    execution_settings = (
+        ("--approval-mode", "approval_mode", execution.get("approval_mode")),
+        ("--timeout-sec", "timeout_sec", execution.get("timeout_sec")),
+        (
+            "--max-live-calls-per-goal",
+            "max_live_calls_per_goal",
+            execution.get("max_live_calls_per_goal", old_history_gate.get("max_live_calls_per_goal")),
+        ),
+        (
+            "--max-live-cost-per-goal-usd",
+            "max_live_cost_per_goal_usd",
+            execution.get("max_live_cost_per_goal_usd", old_history_gate.get("max_live_cost_per_goal_usd")),
+        ),
+    )
+    for flag, attribute, value in execution_settings:
+        if value not in (None, "") and not flag_present(argv, flag):
+            setattr(args, attribute, value)
+    if execution.get("allow_repeat_packet") and not flag_present(argv, "--allow-repeat-packet"):
+        args.allow_repeat_packet = True
+    if execution.get("allow_budget_risk") and not flag_present(argv, "--allow-budget-risk"):
+        args.allow_budget_risk = True
+
+    checkpoint = packet.get("checkpoint") if isinstance(packet.get("checkpoint"), dict) else {}
+    checkpoint_settings = (
+        ("--decision-question", "decision_question", checkpoint.get("decision_question")),
+        ("--preferred-option", "preferred_option", checkpoint.get("codex_preferred_option")),
+        ("--checkpoint-state", "checkpoint_state", checkpoint.get("state")),
+    )
+    for flag, attribute, value in checkpoint_settings:
+        if value not in (None, "") and not flag_present(argv, flag):
+            setattr(args, attribute, value)
+    if checkpoint.get("options") and not flag_present(argv, "--decision-option"):
+        args.decision_option = [str(item) for item in checkpoint.get("options", [])]
+    if checkpoint.get("evidence_anchors") and not flag_present(argv, "--evidence-anchor"):
+        args.evidence_anchor = [str(item) for item in checkpoint.get("evidence_anchors", [])]
 
 
 def main(argv: list[str]) -> int:
@@ -2038,7 +2787,10 @@ def main(argv: list[str]) -> int:
     else:
         project_policy = load_project_policy(cwd)
     if args.summarize_history:
-        print(summarize_history(cwd), end="")
+        result = history_summary_result(cwd)
+        print(result["markdown"], end="")
+        if args.emit_json_summary:
+            emit_json_summary(result)
         return 0
 
     existing_stats: dict[str, Any] | None = None
@@ -2049,10 +2801,7 @@ def main(argv: list[str]) -> int:
         stats_path = run_dir / "stats.json"
         if stats_path.is_file():
             existing_stats = json.loads(stats_path.read_text(encoding="utf-8"))
-        if packet.get("audit_kind") in {"review", "checkpoint"} and args.audit_kind == "review":
-            args.audit_kind = str(packet.get("audit_kind"))
-        if packet.get("goal_id") and not args.goal_id:
-            args.goal_id = str(packet.get("goal_id"))
+        restore_args_from_run(args, packet, existing_stats, argv)
         print(f"Reusing audit packet from: {run_dir}")
     else:
         timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2085,6 +2834,10 @@ def main(argv: list[str]) -> int:
             "Reused run directory has no stored prompt_sha256; pass --expect-prompt-sha256 for live external calls."
         )
         preflight["ok"] = False
+    budget_reason = budget_gate_reason(stats, args)
+    if args.preflight and budget_reason:
+        preflight["issues"].append(budget_gate_message(budget_reason, stats, args))
+        preflight["ok"] = False
     preflight["stats"] = stats
     write_json(run_dir / "packet.json", packet)
     write_json(run_dir / "stats.json", stats)
@@ -2099,11 +2852,27 @@ def main(argv: list[str]) -> int:
         args.context_profile,
         args.approval_mode,
         args.max_live_prompt_tokens,
+        args.model,
+        str(args.max_budget_usd),
+        args.timeout_sec,
+        args.reserved_output_tokens,
+        args.max_live_calls_per_goal,
+        str(args.max_live_cost_per_goal_usd),
+        args.allow_repeat_packet,
+        args.allow_budget_risk,
+        args.decision_question or "",
+        list(args.decision_option or []),
+        args.preferred_option or "",
+        args.checkpoint_state or "",
+        list(args.evidence_anchor or []),
     )
+    handoff = manual_handoff_info(run_dir, cwd, args)
 
     print(f"Audit packet: {run_dir / 'packet.json'}")
     print(f"Report: {run_dir / 'report.md'}")
     print(f"Summary: {run_dir / 'summary.json'}")
+    print(f"Send-live script: {handoff['send_live_script']}")
+    print(f"Manual live command: {handoff['send_live_command']}")
     print(f"Prompt chars: {stats['prompt_chars']} (~{stats['estimated_prompt_tokens']} tokens)")
     print(f"Prompt sha256: {stats['prompt_sha256']}")
     print(f"Audit depth: {args.audit_depth}")
@@ -2130,10 +2899,12 @@ def main(argv: list[str]) -> int:
         print(cap_text(prompt, 4_000, "prompt preview"))
 
     if args.preflight:
-        terminal_reason = detect_terminal_reason(None, args, preflight)
+        terminal_reason = budget_reason or detect_terminal_reason(None, args, preflight)
         summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, None, args, terminal_reason)
         if args.emit_json_summary:
             emit_json_summary(summary)
+        if budget_reason:
+            return 68
         return 0 if preflight["ok"] else 65
 
     if not args.call and not args.mock:
@@ -2142,9 +2913,26 @@ def main(argv: list[str]) -> int:
             emit_json_summary(summary)
         print("Claude call: skipped (pass --call to spend tokens)")
         return 0
+    if args.call and not args.mock and args.live_execution == "manual":
+        summary = finalize_run_artifacts(
+            cwd,
+            run_dir,
+            packet,
+            prompt,
+            stats,
+            preflight,
+            None,
+            args,
+            "manual_handoff_required",
+        )
+        print("Claude call: automatic live execution is disabled by configuration.")
+        print(f"Run the reviewed handoff script manually: {handoff['send_live_command']}")
+        if args.emit_json_summary:
+            emit_json_summary(summary)
+        return 0
     if args.call and not args.mock and args.require_project_approval and not load_project_policy(cwd):
         preflight["warnings"].append(
-            f"Project live-send policy is missing. Approve once with --approve-project-live-send or MCP fable_audit_approve_project. Expected path: {project_policy_path(cwd)}"
+            f"Project live-send policy is missing. Approve once with --approve-project-live-send or MCP frontier_audit_approve_project. Expected path: {project_policy_path(cwd)}"
         )
         summary = finalize_run_artifacts(
             cwd,
@@ -2158,7 +2946,7 @@ def main(argv: list[str]) -> int:
             "needs_project_approval",
         )
         print("Refusing live Claude call: project approval policy is required for this cwd.")
-        print(f"Approval command: tools\\fable-auditor\\fable_audit.ps1 --approve-project-live-send")
+        print("Approval command: frontier_audit.ps1 --approve-project-live-send")
         if args.emit_json_summary:
             emit_json_summary(summary)
         return 66
@@ -2168,13 +2956,7 @@ def main(argv: list[str]) -> int:
         if args.emit_json_summary:
             emit_json_summary(summary)
         return 64
-    if args.call and not args.mock and not preflight["ok"]:
-        summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, None, args, "preflight_blocked")
-        print("Refusing live Claude call: external-send preflight failed.")
-        if args.emit_json_summary:
-            emit_json_summary(summary)
-        return 65
-    if args.call and not args.mock and budget_reserve_insufficient(stats, args):
+    if args.call and not args.mock and paid_fable_opt_in_required(args):
         summary = finalize_run_artifacts(
             cwd,
             run_dir,
@@ -2184,13 +2966,32 @@ def main(argv: list[str]) -> int:
             preflight,
             None,
             args,
-            "budget_reserve_insufficient",
+            "fable_paid_opt_in_required",
         )
-        estimate = stats.get("budget_estimate") or {}
-        print(
-            "Refusing live Claude call: max budget is below the reserved-output minimum "
-            f"({format_usd(args.max_budget_usd)} < {format_usd(estimate.get('estimated_min_budget_usd', 0))})."
+        print("Refusing metered Fable live call: this individual run has no paid-Fable opt-in.")
+        print("Pass --allow-paid-fable, or run send-live.ps1 with -AllowPaidFable, only after intentional approval.")
+        if args.emit_json_summary:
+            emit_json_summary(summary)
+        return 69
+    if args.call and not args.mock and not preflight["ok"]:
+        summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, None, args, "preflight_blocked")
+        print("Refusing live Claude call: external-send preflight failed.")
+        if args.emit_json_summary:
+            emit_json_summary(summary)
+        return 65
+    if args.call and not args.mock and budget_reason:
+        summary = finalize_run_artifacts(
+            cwd,
+            run_dir,
+            packet,
+            prompt,
+            stats,
+            preflight,
+            None,
+            args,
+            budget_reason,
         )
+        print(f"Refusing live Claude call: {budget_gate_message(budget_reason, stats, args)}")
         print("Pass --allow-budget-risk to override, or reduce output/context profile.")
         if args.emit_json_summary:
             emit_json_summary(summary)
@@ -2252,12 +3053,8 @@ def main(argv: list[str]) -> int:
     if has_structured_output_failure(result):
         print("Claude call is marked non-success because structured auditor JSON was not parsed cleanly.")
         return 4
-    if (
-        isinstance(telemetry, dict)
-        and telemetry.get("expected_primary_model") == "claude-fable-5"
-        and telemetry.get("fallback_status") in {"fallback", "mixed"}
-    ):
-        print("Fable call is marked non-success because Opus/fallback primary model usage was detected.")
+    if isinstance(telemetry, dict) and telemetry.get("fallback_status") in {"fallback", "mixed"}:
+        print("Auditor call is marked non-success because fallback or mixed primary model usage was detected.")
         return 3
     return 0
 

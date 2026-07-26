@@ -24,7 +24,7 @@ jobs:
 
       - name: Python compile
         shell: pwsh
-        run: python -m py_compile fable_audit.py
+        run: python -m py_compile frontier_audit.py fable_audit.py
 
       - name: Node syntax check
         shell: pwsh
@@ -33,6 +33,6 @@ jobs:
       - name: Unit tests
         shell: pwsh
         env:
-          FABLE_AUDITOR_PYTHON: python
-          FABLE_AUDITOR_POWERSHELL: pwsh
+          FRONTIER_AUDITOR_PYTHON: python
+          FRONTIER_AUDITOR_POWERSHELL: pwsh
         run: python -m unittest discover -s tests

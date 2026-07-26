@@ -10,6 +10,16 @@ param(
 
 begin {
     $ErrorActionPreference = "Stop"
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $OutputEncoding = $Utf8NoBom
+    try {
+        [Console]::InputEncoding = $Utf8NoBom
+        [Console]::OutputEncoding = $Utf8NoBom
+    } catch {
+        # Some non-interactive hosts do not expose console encoding setters.
+    }
+    $env:PYTHONIOENCODING = "utf-8"
+    $env:PYTHONUTF8 = "1"
     $PipelineLines = New-Object System.Collections.Generic.List[string]
 }
 
@@ -21,28 +31,54 @@ process {
 
 end {
     $ScriptPath = Join-Path $PSScriptRoot "fable_audit.py"
-    $Candidates = @(
-        $env:FABLE_AUDITOR_PYTHON,
-        $env:PYTHON,
-        "python",
-        "py"
-    ) | Where-Object { $_ -and $_.Trim().Length -gt 0 }
+    $Candidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($Candidate in @($env:FRONTIER_AUDITOR_PYTHON, $env:FABLE_AUDITOR_PYTHON, $env:PYTHON, "python", "python3")) {
+        if ($Candidate -and $Candidate.Trim().Length -gt 0) {
+            $Candidates.Add($Candidate)
+        }
+    }
+
+    $LocalPythonRoot = if ($env:LOCALAPPDATA) {
+        Join-Path $env:LOCALAPPDATA "Programs\Python"
+    } else {
+        $null
+    }
+    if ($LocalPythonRoot -and (Test-Path -LiteralPath $LocalPythonRoot -PathType Container)) {
+        Get-ChildItem -LiteralPath $LocalPythonRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+                $LocalPython = Join-Path $_.FullName "python.exe"
+                if (Test-Path -LiteralPath $LocalPython -PathType Leaf) {
+                    $Candidates.Add($LocalPython)
+                }
+            }
+    }
+    $Candidates.Add("py")
 
     $Python = $null
     foreach ($Candidate in $Candidates) {
-        if (Test-Path -LiteralPath $Candidate) {
-            $Python = $Candidate
-            break
+        $Executable = if (Test-Path -LiteralPath $Candidate -PathType Leaf) {
+            $Candidate
+        } else {
+            $Resolved = Get-Command $Candidate -ErrorAction SilentlyContinue
+            if ($Resolved) { $Resolved.Source } else { $null }
         }
-        $Resolved = Get-Command $Candidate -ErrorAction SilentlyContinue
-        if ($Resolved) {
-            $Python = $Resolved.Source
-            break
+        if (-not $Executable) {
+            continue
+        }
+        try {
+            & $Executable -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 3)" *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $Python = $Executable
+                break
+            }
+        } catch {
+            continue
         }
     }
 
     if (-not $Python) {
-        Write-Error "Python executable not found. Set FABLE_AUDITOR_PYTHON to a Python 3 path."
+        Write-Error "Python executable not found. Set FRONTIER_AUDITOR_PYTHON (or legacy FABLE_AUDITOR_PYTHON) to a Python 3 path."
         exit 127
     }
 

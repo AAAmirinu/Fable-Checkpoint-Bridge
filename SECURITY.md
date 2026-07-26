@@ -1,16 +1,23 @@
 # Security Policy
 
-Fable Auditor Bridge creates audit packets that may be sent to Claude Code and
-Anthropic-hosted models when `--call --allow-external-send` is used.
+Frontier Audit Bridge creates audit packets that may be sent to Claude Code and
+Anthropic-hosted models when automatic live execution is explicitly enabled or
+the generated manual handoff script is run.
 
 ## Data handling model
 
 - `preflight` and `mock` do not send data to Claude Code.
-- `call` sends the generated prompt through Claude Code stdin.
+- With the default `live_execution: manual`, `call` prepares artifacts and
+  `send-live.ps1` without contacting Anthropic.
+- `send-live.ps1`, or `call` with `--live-execution auto
+  --allow-external-send`, sends the generated prompt through Claude Code stdin.
 - Audit artifacts are written under the target project's `.ai/audits/`
   directory.
-- The global index defaults to `~/.ai/fable-auditor/global-index.jsonl` and can
-  be overridden with `FABLE_AUDITOR_GLOBAL_DIR`.
+- When conversation context is enabled, `packet.json`, `prompt.md`, and
+  `report.md` can contain full user prompts and summaries of agent responses.
+- The global index defaults to `~/.ai/frontier-auditor/global-index.jsonl` and
+  can be overridden with `FRONTIER_AUDITOR_GLOBAL_DIR`. The legacy
+  `~/.ai/fable-auditor/` path and `FABLE_AUDITOR_GLOBAL_DIR` remain supported.
 
 ## Secrets
 
