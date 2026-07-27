@@ -1,12 +1,14 @@
 # Release Checklist
 
-Use `tools/frontier-auditor` as the repository root when publishing this tool.
-Do not publish the parent workspace wholesale.
+Publish from the reviewed root of the public `Frontier-Audit-Bridge`
+repository. Treat `tools/frontier-auditor` and `tools/fable-auditor` as
+deployment mirrors only; never copy them back over reviewed repository source
+or publish from them.
 
-## Before First Push
+## Before Release
 
-- [ ] Create a fresh repository directory.
-- [ ] Copy the contents of `tools/frontier-auditor/` into that repository root.
+- [ ] Confirm the current directory is the public repository root.
+- [ ] Confirm the intended commit is on the release branch and the worktree is clean.
 - [ ] Confirm `.ai/`, audit reports, project policies, and local logs are absent.
 - [ ] Run:
 
@@ -14,6 +16,8 @@ Do not publish the parent workspace wholesale.
 python -m py_compile .\frontier_audit.py .\fable_audit.py
 node --check .\mcp-server.js
 python -m unittest discover -s tests
+npm pack --dry-run
+python -m pip wheel . --no-deps --wheel-dir .\dist
 ```
 
 - [ ] Search for local paths and secrets:
@@ -24,28 +28,19 @@ rg -n "C:\\Users|F:\\|OneDrive|api[_-]?key|password|secret|token|BEGIN .*PRIVATE
 
 Expected matches are only documentation examples or redaction tests.
 
-## Recommended First Commit
+## Compatibility
 
-Include:
-
-- `README.md`
-- `SECURITY.md`
-- `LICENSE`
-- `pyproject.toml`
-- `package.json`
-- `.gitignore`
-- `.github/workflows/test.yml`
-- `frontier_audit.py`
-- `frontier_audit.ps1`
-- `fable_audit.py` (legacy alias)
-- `fable_audit.ps1` (legacy alias)
-- `mcp-server.js`
-- `tests/`
+- [ ] Verify the old and new Git remote URLs resolve to the same default-branch SHA.
+- [ ] Verify `fable-audit` and `frontier-audit` are both present in wheel entry points.
+- [ ] Verify `fable-auditor-mcp` and `frontier-auditor-mcp` are both present in npm metadata.
+- [ ] Verify all four `fable_audit_*` MCP aliases behave like their `frontier_audit_*` counterparts.
+- [ ] Check npm and PyPI for any previously published old distribution name.
+- [ ] If an old distribution name was ever published, release a deprecated compatibility shim instead of abandoning its upgrade path.
 
 ## Versioning
 
-The model-neutral rename starts at `0.3.0`. Before tagging a release, verify live behavior manually with
-a tiny `--preset minimal --preflight`, then a deliberate low-budget mock or
-live call if you are comfortable spending Claude Code tokens.
+The model-neutral rename starts at `0.3.0`. Before tagging a release, verify
+behavior with a tiny `--preset minimal --preflight`, then a mock. A paid live
+call is optional and must retain the normal per-run approval requirement.
 
 Do not include generated `.ai/audits/` artifacts in releases.

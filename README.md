@@ -125,6 +125,43 @@ The previous `fable_auditor`, `fable_audit_*`, `fable_audit.py`/`.ps1`,
 `FABLE_AUDITOR_*`, and `.ai/fable-auditor/` names remain supported as legacy
 aliases. They do not select or authorize the Fable model.
 
+Existing pre-0.3 checkouts do not need an immediate configuration change:
+
+- The previous GitHub clone URL redirects to this repository.
+- Existing `[mcp_servers.fable_auditor]` blocks can keep their current server
+  key, old script path, and `FABLE_AUDITOR_*` environment variables.
+- Calls to all four `fable_audit_*` MCP tools continue to work.
+- Existing project config, approval policy, and global history under
+  `.ai/fable-auditor/` remain readable.
+- `fable-audit` remains an installed Python command and
+  `fable-auditor-mcp` remains an npm binary alias.
+
+To adopt the new names, update one integration at a time and restart its MCP
+client. Renaming the configured server key is optional; it is a client-local
+label. The MCP protocol keeps `serverInfo.name = "fable-auditor"` as a stable
+machine identifier for strict older clients. The configured server key,
+canonical tool names, package metadata, and documentation use the
+`Frontier Audit Bridge` name.
+
+The old npm and PyPI distribution names were not published before the 0.3
+rename, so no registry upgrade shim is required. Users who installed editable
+from a clone can migrate without losing the old command:
+
+```powershell
+git pull
+python -m pip uninstall fable-auditor-bridge
+python -m pip install -e .
+fable-audit --help
+frontier-audit --help
+```
+
+The old Git remote redirects automatically. Updating its visible URL is
+optional:
+
+```powershell
+git remote set-url origin https://github.com/AAAmirinu/Frontier-Audit-Bridge.git
+```
+
 ## Auditor Configuration
 
 The bundled [`auditor-config.json`](auditor-config.json) selects Opus 5 by
@@ -147,10 +184,11 @@ override:
 }
 ```
 
-Precedence is: `--config`, `FRONTIER_AUDITOR_CONFIG`, project-local config,
-legacy `FABLE_AUDITOR_CONFIG`, bundled
-config. `--auditor-profile` and `--model` override the selected profile for one
-run.
+Precedence is: `--config`, `FRONTIER_AUDITOR_CONFIG`, legacy
+`FABLE_AUDITOR_CONFIG`, project-local `.ai/frontier-auditor/config.json`,
+legacy project-local `.ai/fable-auditor/config.json`, then the bundled config.
+This preserves the previous environment override behavior.
+`--auditor-profile` and `--model` override the selected profile for one run.
 
 Selecting the Fable profile does not authorize a paid live call. Packet builds,
 mock runs, and preflight remain available, but every metered Fable live run also
