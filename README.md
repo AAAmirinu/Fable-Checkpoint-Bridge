@@ -462,6 +462,12 @@ terminal_reason=budget_below_recommended
 with `recommended_budget_usd`, so reports never claim that a larger budget is
 numerically below a smaller minimum.
 
+Estimator v3 includes Claude Code's repeated structured-output turns, Opus/Fable
+1-hour cache writes, cache reads, and the auxiliary Haiku routing pass. The
+component estimates and pricing assumptions are saved in `stats.json`; they are
+deliberately conservative because a budget stop before schema completion yields
+no independent verdict.
+
 Override only when partial output is acceptable:
 
 ```powershell
@@ -473,6 +479,13 @@ Per goal, live calls are capped by default:
 - maximum 3 live attempts,
 - maximum `$6.00` cumulative cost,
 - no repeat of the same `packet_sha256`.
+
+An atomic active-run marker also blocks the same packet before the completed
+run reaches either history index. This remains enforced when
+`--allow-repeat-packet` is present. If a parent terminal or MCP caller times out,
+inspect the original run's `live-run-state.json`, `summary.json`, and report
+before retrying; the child audit may still be finishing under its longer
+process timeout.
 
 The projected call budget must fit inside the remaining goal cap. For example,
 `$4.35` already spent plus a `$3.00` requested ceiling is blocked by a `$6.00`
@@ -503,6 +516,8 @@ Important files:
 - `stats.json`: hashes, token estimates, model telemetry, and terminal reason.
 - `preflight.json`: issues and warnings before live send.
 - `run.json`: raw Claude/mock metadata.
+- `live-run-state.json`: running/completed lease state and child PID for live
+  duplicate protection.
 - `send-live.ps1`: manual handoff script for running the exact packet outside
   the current agent sandbox.
 
