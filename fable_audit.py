@@ -16,9 +16,11 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 from typing import Any
+import uuid
 
 
 DEFAULT_MAX_INPUT_CHARS = 60_000
@@ -125,7 +127,7 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_diff_chars": 3_000,
         "max_file_chars": 1_500,
         "max_live_prompt_tokens": 2_000,
-        "max_budget_usd": "0.12",
+        "max_budget_usd": "0.45",
         "output_profile": "compact",
         "timeout_sec": 120,
     },
@@ -134,7 +136,7 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_diff_chars": 14_000,
         "max_file_chars": 5_000,
         "max_live_prompt_tokens": 8_000,
-        "max_budget_usd": "0.25",
+        "max_budget_usd": "0.80",
         "output_profile": "compact",
         "timeout_sec": 180,
     },
@@ -143,7 +145,7 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_diff_chars": 45_000,
         "max_file_chars": 14_000,
         "max_live_prompt_tokens": 30_000,
-        "max_budget_usd": "0.75",
+        "max_budget_usd": "2.50",
         "output_profile": "standard",
         "timeout_sec": 300,
     },
@@ -152,18 +154,23 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_diff_chars": 90_000,
         "max_file_chars": 28_000,
         "max_live_prompt_tokens": 60_000,
-        "max_budget_usd": "3.00",
+        "max_budget_usd": "4.50",
         "output_profile": "standard",
         "timeout_sec": 600,
     },
 }
 
 EXPECTED_OUTPUT_TOKENS_BY_DEPTH = {
-    "quick": 1_200,
-    "standard": 2_500,
-    "deep": 4_500,
-    "max": 8_000,
+    "quick": 2_000,
+    "standard": 4_000,
+    "deep": 8_000,
+    "max": 12_000,
 }
+
+ACTIVE_RUN_MARKER_DIR = ".active-runs"
+ACTIVE_RUN_STATE_FILE = "live-run-state.json"
+ACTIVE_RUN_GRACE_SEC = 120
+ACTIVE_RUN_MIN_LEASE_SEC = 900
 
 DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
     "config_version": 1,
@@ -188,7 +195,7 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
                     "max_diff_chars": 5_000,
                     "max_file_chars": 2_500,
                     "max_live_prompt_tokens": 4_000,
-                    "max_budget_usd": "0.12",
+                    "max_budget_usd": "0.20",
                     "output_profile": "compact",
                 },
                 "standard": {
@@ -204,7 +211,7 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
                     "max_diff_chars": 100_000,
                     "max_file_chars": 32_000,
                     "max_live_prompt_tokens": 70_000,
-                    "max_budget_usd": "1.00",
+                    "max_budget_usd": "2.25",
                     "output_profile": "standard",
                 },
                 "max": {
@@ -212,7 +219,7 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
                     "max_diff_chars": 250_000,
                     "max_file_chars": 80_000,
                     "max_live_prompt_tokens": 170_000,
-                    "max_budget_usd": "2.25",
+                    "max_budget_usd": "6.00",
                     "output_profile": "standard",
                 },
             },
@@ -239,6 +246,7 @@ NON_LIVE_TERMINAL_REASONS = {
     "budget_reserve_insufficient",
     "budget_below_recommended",
     "duplicate_packet",
+    "live_call_in_progress",
     "call_cap_exceeded",
     "manual_handoff_required",
 }
@@ -443,7 +451,7 @@ def build_packet(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
             "reserved_output_tokens": args.reserved_output_tokens,
         },
         "execution_policy": {
-            "budget_estimator_version": 2,
+            "budget_estimator_version": 3,
             "recommended_budget_floor_usd": depth_budget_floor(args),
             "expected_output_tokens": EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500),
             "input_usd_per_mtok": input_rate,
@@ -789,9 +797,19 @@ def apply_auditor_config(args: argparse.Namespace, argv: list[str], cwd: Path) -
     config, config_path = load_auditor_config(cwd, args.config)
     profiles = config.get("profiles") if isinstance(config.get("profiles"), dict) else {}
     explicit_profile = flag_present(argv, "--auditor-profile")
+    explicit_model = flag_present(argv, "--model")
     env_model = env_with_legacy("FRONTIER_AUDITOR_MODEL", "FABLE_AUDITOR_MODEL")
     profile_name = args.auditor_profile or str(config.get("active_profile") or "opus5")
-    if env_model and not explicit_profile and not flag_present(argv, "--model"):
+    if explicit_model and not explicit_profile:
+        requested_primary = expected_primary_model(args.model)
+        for candidate_name, candidate in profiles.items():
+            if (
+                isinstance(candidate, dict)
+                and expected_primary_model(str(candidate.get("model") or "")) == requested_primary
+            ):
+                profile_name = str(candidate_name)
+                break
+    elif env_model and not explicit_profile:
         for candidate_name, candidate in profiles.items():
             if isinstance(candidate, dict) and str(candidate.get("model") or "").lower() == env_model.lower():
                 profile_name = str(candidate_name)
@@ -1080,12 +1098,42 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
     )
     depth_budget = depth_budget_floor(args)
     input_rate, output_rate = model_pricing(args)
-    raw_minimum = (prompt_tokens * input_rate + reserved_output_tokens * output_rate) / 1_000_000
-    raw_expected = (prompt_tokens * input_rate + expected_output_tokens * output_rate) / 1_000_000
-    # Claude Code may use a small auxiliary model and structured-output retries.
-    # Reserve a fixed floor plus headroom around the public per-token prices.
-    minimum = 0.03 + raw_minimum * 1.20
-    scaled_budget = 0.05 + raw_expected * 1.55
+    cache_creation_rate = input_rate * 2.0
+    cache_read_rate = input_rate * 0.1
+    auxiliary_input_rate = 1.0
+    minimum_cache_creation_tokens = prompt_tokens + 6_000
+    expected_cache_creation_tokens = max(int(prompt_tokens * 2.10), prompt_tokens + 8_000)
+    expected_cache_read_tokens = max(prompt_tokens * 2, prompt_tokens + 8_000)
+    expected_auxiliary_input_tokens = int(prompt_tokens * 1.5)
+    raw_minimum = (
+        prompt_tokens * input_rate
+        + minimum_cache_creation_tokens * cache_creation_rate
+        + reserved_output_tokens * output_rate
+        + expected_auxiliary_input_tokens * auxiliary_input_rate
+    ) / 1_000_000
+    raw_expected = (
+        prompt_tokens * input_rate
+        + expected_cache_creation_tokens * cache_creation_rate
+        + expected_cache_read_tokens * cache_read_rate
+        + expected_output_tokens * output_rate
+        + expected_auxiliary_input_tokens * auxiliary_input_rate
+    ) / 1_000_000
+    cost_components = {
+        "primary_input_usd": round(prompt_tokens * input_rate / 1_000_000, 6),
+        "cache_creation_usd": round(expected_cache_creation_tokens * cache_creation_rate / 1_000_000, 6),
+        "cache_read_usd": round(expected_cache_read_tokens * cache_read_rate / 1_000_000, 6),
+        "primary_output_usd": round(expected_output_tokens * output_rate / 1_000_000, 6),
+        "auxiliary_input_usd": round(
+            expected_auxiliary_input_tokens * auxiliary_input_rate / 1_000_000,
+            6,
+        ),
+        "raw_expected_total_usd": round(raw_expected, 6),
+    }
+    # Claude Code uses a 1-hour cache, repeated structured-output turns, and a
+    # small Haiku routing pass. Keep the estimate explicit so telemetry can
+    # calibrate these multipliers without changing the public interface.
+    minimum = 0.03 + raw_minimum * 1.05
+    scaled_budget = 0.05 + raw_expected * 1.10
     recommended = max(depth_budget, scaled_budget)
     minimum = max(DEFAULT_OPUS_FABLE_MIN_BUDGET_USD, minimum)
     max_budget = parse_usd(getattr(args, "max_budget_usd", 0))
@@ -1098,16 +1146,26 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
     else:
         budget_status = "ok"
     return {
-        "budget_estimator_version": 2,
+        "budget_estimator_version": 3,
         "estimated_min_budget_usd": round(minimum, 3),
         "recommended_budget_usd": round(recommended, 3),
         "expected_output_tokens": expected_output_tokens,
         "reserved_output_tokens": reserved_output_tokens,
         "estimated_total_tokens_with_reserve": prompt_tokens + reserved_output_tokens,
+        "estimated_cache_creation_tokens": expected_cache_creation_tokens,
+        "estimated_cache_read_tokens": expected_cache_read_tokens,
+        "estimated_auxiliary_input_tokens": expected_auxiliary_input_tokens,
         "max_budget_usd": round(max_budget, 3),
         "budget_status": budget_status,
         "input_usd_per_mtok": input_rate,
         "output_usd_per_mtok": output_rate,
+        "cache_creation_usd_per_mtok": cache_creation_rate,
+        "cache_read_usd_per_mtok": cache_read_rate,
+        "auxiliary_input_usd_per_mtok": auxiliary_input_rate,
+        "cache_creation_prompt_multiplier": 2.10,
+        "cache_read_prompt_multiplier": 2.0,
+        "auxiliary_input_prompt_multiplier": 1.5,
+        "cost_components_usd": cost_components,
     }
 
 
@@ -1640,6 +1698,11 @@ def build_run_summary(
         **manual_handoff_info(run_dir, cwd, args),
         "packet_path": str(run_dir / "packet.json"),
         "prompt_path": str(run_dir / "prompt.md"),
+        "live_run_state_path": (
+            str(run_dir / ACTIVE_RUN_STATE_FILE)
+            if (run_dir / ACTIVE_RUN_STATE_FILE).is_file()
+            else None
+        ),
         "created_at": packet.get("created_at"),
         "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "goal": packet.get("goal"),
@@ -1735,6 +1798,193 @@ def goal_id_for(packet: dict[str, Any], args: argparse.Namespace) -> str:
     return args.goal_id or str(packet.get("goal_id") or safe_slug(str(packet.get("goal") or "audit")))
 
 
+def active_run_marker_dir(cwd: Path, packet_sha256: str) -> Path:
+    return cwd / ".ai" / "audits" / ACTIVE_RUN_MARKER_DIR / packet_sha256
+
+
+def parse_utc_timestamp(value: Any) -> dt.datetime | None:
+    try:
+        parsed = dt.datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def process_is_alive(pid: Any) -> bool:
+    try:
+        value = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if value <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        handle = ctypes.windll.kernel32.OpenProcess(
+            process_query_limited_information,
+            False,
+            value,
+        )
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == still_active
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(value, 0)
+    except (OSError, ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def read_active_run_marker(
+    cwd: Path,
+    packet_sha256: str,
+    *,
+    now: dt.datetime | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    marker_dir = active_run_marker_dir(cwd, packet_sha256)
+    marker_path = marker_dir / "marker.json"
+    if not marker_dir.is_dir():
+        return None, False
+    state: dict[str, Any] = {}
+    try:
+        loaded = json.loads(marker_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            state = loaded
+    except (OSError, json.JSONDecodeError):
+        pass
+    if not state:
+        state = {
+            "status": "running",
+            "packet_sha256": packet_sha256,
+            "run_dir": "",
+            "started_at": dt.datetime.fromtimestamp(
+                marker_dir.stat().st_mtime,
+                tz=dt.timezone.utc,
+            ).isoformat(),
+        }
+    current = now or dt.datetime.now(dt.timezone.utc)
+    stale_after = parse_utc_timestamp(state.get("stale_after"))
+    if stale_after is None:
+        started = parse_utc_timestamp(state.get("started_at")) or current
+        stale_after = started + dt.timedelta(seconds=ACTIVE_RUN_MIN_LEASE_SEC)
+    same_host = not state.get("hostname") or state.get("hostname") == socket.gethostname()
+    process_alive = same_host and (
+        process_is_alive(state.get("owner_pid")) or process_is_alive(state.get("claude_pid"))
+    )
+    stale = current > stale_after and not process_alive
+    state["process_alive"] = process_alive
+    state["stale"] = stale
+    return state, stale
+
+
+def acquire_active_run_marker(
+    cwd: Path,
+    run_dir: Path,
+    packet: dict[str, Any],
+    stats: dict[str, Any],
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    packet_sha256 = str(stats.get("packet_sha256") or "")
+    marker_dir = active_run_marker_dir(cwd, packet_sha256)
+    marker_root = marker_dir.parent
+    marker_root.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            marker_dir.mkdir()
+            break
+        except FileExistsError:
+            existing, stale = read_active_run_marker(cwd, packet_sha256)
+            if not stale:
+                return {"ok": False, "state": existing or {}, "marker_dir": str(marker_dir)}
+            stale_name = (
+                f"{packet_sha256}.stale-"
+                f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-"
+                f"{uuid.uuid4().hex[:8]}.json"
+            )
+            try:
+                write_json(marker_root / stale_name, existing or {})
+                marker_path = marker_dir / "marker.json"
+                if marker_path.is_file():
+                    marker_path.unlink()
+                marker_dir.rmdir()
+            except OSError:
+                return {"ok": False, "state": existing or {}, "marker_dir": str(marker_dir)}
+    else:
+        return {"ok": False, "state": {}, "marker_dir": str(marker_dir)}
+
+    now = dt.datetime.now(dt.timezone.utc)
+    lease_seconds = max(int(getattr(args, "timeout_sec", 0) or 0) + ACTIVE_RUN_GRACE_SEC, ACTIVE_RUN_MIN_LEASE_SEC)
+    state = {
+        "state_version": 1,
+        "lease_id": uuid.uuid4().hex,
+        "status": "running",
+        "packet_sha256": packet_sha256,
+        "goal_id": goal_id_for(packet, args),
+        "run_dir": str(run_dir),
+        "hostname": socket.gethostname(),
+        "owner_pid": os.getpid(),
+        "claude_pid": None,
+        "started_at": now.isoformat(),
+        "stale_after": (now + dt.timedelta(seconds=lease_seconds)).isoformat(),
+        "timeout_sec": int(getattr(args, "timeout_sec", 0) or 0),
+    }
+    write_json(marker_dir / "marker.json", state)
+    write_json(run_dir / ACTIVE_RUN_STATE_FILE, state)
+    return {"ok": True, "state": state, "marker_dir": str(marker_dir)}
+
+
+def update_active_run_child_pid(lease: dict[str, Any] | None, run_dir: Path, child_pid: int) -> None:
+    if not lease or not lease.get("ok"):
+        return
+    state = dict(lease.get("state") or {})
+    state["claude_pid"] = child_pid
+    lease["state"] = state
+    marker_dir = Path(str(lease["marker_dir"]))
+    write_json(marker_dir / "marker.json", state)
+    write_json(run_dir / ACTIVE_RUN_STATE_FILE, state)
+
+
+def release_active_run_marker(
+    lease: dict[str, Any] | None,
+    run_dir: Path,
+    terminal_reason: str,
+) -> None:
+    if not lease or not lease.get("ok"):
+        return
+    state = dict(lease.get("state") or {})
+    state.update(
+        {
+            "status": "completed",
+            "terminal_reason": terminal_reason,
+            "completed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+    )
+    write_json(run_dir / ACTIVE_RUN_STATE_FILE, state)
+    marker_dir = Path(str(lease["marker_dir"]))
+    marker_path = marker_dir / "marker.json"
+    try:
+        current = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        current = {}
+    if current.get("lease_id") != state.get("lease_id"):
+        return
+    try:
+        marker_path.unlink()
+        marker_dir.rmdir()
+    except OSError:
+        pass
+
+
 def history_rows_for_cwd(cwd: Path) -> list[dict[str, Any]]:
     rows = read_jsonl(GLOBAL_AUDITOR_DIR / "global-index.jsonl")
     if not rows:
@@ -1773,8 +2023,20 @@ def live_history_gate(cwd: Path, packet: dict[str, Any], stats: dict[str, Any], 
     issues: list[str] = []
     warnings: list[str] = []
     terminal_reason = ""
+    active_state, active_stale = read_active_run_marker(cwd, packet_hash) if packet_hash else (None, False)
+    if active_state and not active_stale:
+        terminal_reason = "live_call_in_progress"
+        issues.append(
+            "An identical packet is already running"
+            f" for goal_id={active_state.get('goal_id') or goal_id};"
+            f" inspect {active_state.get('run_dir') or 'the active audit directory'} before retrying."
+        )
+    elif active_state and active_stale:
+        warnings.append(
+            f"A stale active-run marker exists for packet_sha256={packet_hash}; the next live claim may archive it."
+        )
     if duplicate:
-        terminal_reason = "duplicate_packet"
+        terminal_reason = terminal_reason or "duplicate_packet"
         issues.append(
             f"Identical packet_sha256 was already sent for goal_id={goal_id}; add new evidence or pass --allow-repeat-packet."
         )
@@ -2038,6 +2300,7 @@ def write_report(
         "- [preflight.json](preflight.json)",
         "- [summary.json](summary.json)",
         "- [run.json](run.json)",
+        f"- [{ACTIVE_RUN_STATE_FILE}]({ACTIVE_RUN_STATE_FILE})",
         "- [claude_stdout.txt](claude_stdout.txt)",
         "- [claude_stderr.txt](claude_stderr.txt)",
         "- [partial_output.md](partial_output.md)",
@@ -2299,6 +2562,8 @@ def write_send_script(
             f"$BridgePy = '{bridge_py}'",
             f"$RunDir = '{run_dir_arg}'",
             "$ExitCode = 0",
+            f"Write-Host 'Audit process timeout: {int(timeout_sec)}s. Do not apply a shorter parent-shell timeout.'",
+            "Write-Host \"If the caller disconnects, inspect $RunDir\\live-run-state.json and summary.json before retrying.\"",
             "$CommonArgs = @(",
             *common_args,
             ")",
@@ -2348,7 +2613,12 @@ def terminate_tree(proc: subprocess.Popen[str]) -> None:
             pass
 
 
-def run_claude(args: argparse.Namespace, prompt: str, run_dir: Path) -> dict[str, Any]:
+def run_claude(
+    args: argparse.Namespace,
+    prompt: str,
+    run_dir: Path,
+    active_lease: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if args.mock:
         auditor = {
             "verdict": "needs_more_evidence",
@@ -2426,6 +2696,7 @@ def run_claude(args: argparse.Namespace, prompt: str, run_dir: Path) -> dict[str
         creationflags=creationflags,
         preexec_fn=preexec_fn,
     )
+    update_active_run_child_pid(active_lease, run_dir, proc.pid)
     timed_out = False
     try:
         stdout, stderr = proc.communicate(input=prompt, timeout=args.timeout_sec)
@@ -3007,25 +3278,56 @@ def main(argv: list[str]) -> int:
             emit_json_summary(summary)
         return 67
 
-    result = run_claude(args, prompt, run_dir)
-    telemetry = result.get("model_telemetry") if isinstance(result, dict) else {}
-    if isinstance(telemetry, dict):
-        stats.update(
-            {
-                "requested_model": telemetry.get("requested_model", args.model),
-                "expected_primary_model": telemetry.get("expected_primary_model", expected_primary_model(args.model)),
-                "actual_primary_models": telemetry.get("actual_primary_models", []),
-                "auxiliary_models": telemetry.get("auxiliary_models", []),
-                "fallback_models": telemetry.get("fallback_models", []),
-                "fallback_status": telemetry.get("fallback_status", "unknown"),
-                "total_cost_usd": telemetry.get("total_cost_usd", 0),
-                "output_tokens": telemetry.get("output_tokens", 0),
-                "model_usage_summary": telemetry.get("model_usage_summary", []),
-            }
+    active_lease = (
+        acquire_active_run_marker(cwd, run_dir, packet, stats, args)
+        if args.call and not args.mock
+        else None
+    )
+    if active_lease is not None and not active_lease.get("ok"):
+        state = active_lease.get("state") or {}
+        preflight["warnings"].append(
+            "An identical live audit is already in progress"
+            f" at {state.get('run_dir') or active_lease.get('marker_dir')}."
         )
-        write_json(run_dir / "stats.json", stats)
-    terminal_reason = detect_terminal_reason(result, args, preflight)
-    summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, result, args, terminal_reason)
+        summary = finalize_run_artifacts(
+            cwd,
+            run_dir,
+            packet,
+            prompt,
+            stats,
+            preflight,
+            None,
+            args,
+            "live_call_in_progress",
+        )
+        print("Refusing live Claude call: an identical packet is already running.")
+        if args.emit_json_summary:
+            emit_json_summary(summary)
+        return 70
+
+    terminal_reason = "bridge_error"
+    try:
+        result = run_claude(args, prompt, run_dir, active_lease)
+        telemetry = result.get("model_telemetry") if isinstance(result, dict) else {}
+        if isinstance(telemetry, dict):
+            stats.update(
+                {
+                    "requested_model": telemetry.get("requested_model", args.model),
+                    "expected_primary_model": telemetry.get("expected_primary_model", expected_primary_model(args.model)),
+                    "actual_primary_models": telemetry.get("actual_primary_models", []),
+                    "auxiliary_models": telemetry.get("auxiliary_models", []),
+                    "fallback_models": telemetry.get("fallback_models", []),
+                    "fallback_status": telemetry.get("fallback_status", "unknown"),
+                    "total_cost_usd": telemetry.get("total_cost_usd", 0),
+                    "output_tokens": telemetry.get("output_tokens", 0),
+                    "model_usage_summary": telemetry.get("model_usage_summary", []),
+                }
+            )
+            write_json(run_dir / "stats.json", stats)
+        terminal_reason = detect_terminal_reason(result, args, preflight)
+        summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, result, args, terminal_reason)
+    finally:
+        release_active_run_marker(active_lease, run_dir, terminal_reason)
 
     print(f"Claude call: returncode={result.get('returncode')} timed_out={result.get('timed_out')}")
     print(f"Terminal reason: {terminal_reason}")

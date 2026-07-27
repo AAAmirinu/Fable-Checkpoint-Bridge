@@ -21,7 +21,7 @@
           "max_diff_chars": 5000,
           "max_file_chars": 2500,
           "max_live_prompt_tokens": 4000,
-          "max_budget_usd": "0.12",
+          "max_budget_usd": "0.20",
           "output_profile": "compact",
           "timeout_sec": 120
         },
@@ -39,7 +39,7 @@
           "max_diff_chars": 100000,
           "max_file_chars": 32000,
           "max_live_prompt_tokens": 70000,
-          "max_budget_usd": "1.00",
+          "max_budget_usd": "2.25",
           "output_profile": "standard",
           "timeout_sec": 300
         },
@@ -48,7 +48,7 @@
           "max_diff_chars": 250000,
           "max_file_chars": 80000,
           "max_live_prompt_tokens": 170000,
-          "max_budget_usd": "2.25",
+          "max_budget_usd": "6.00",
           "output_profile": "standard",
           "timeout_sec": 600
         }
@@ -61,7 +61,7 @@
       "output_usd_per_mtok": 50,
       "depth_overrides": {
         "max": {
-          "max_budget_usd": "3.00"
+          "max_budget_usd": "4.50"
         }
       }
     }

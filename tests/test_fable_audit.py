@@ -712,7 +712,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(args.live_execution, "manual")
         self.assertEqual(args.max_live_prompt_tokens, 4000)
         self.assertEqual(args.max_input_chars, 12000)
-        self.assertLessEqual(float(args.max_budget_usd), 0.12)
+        self.assertLessEqual(float(args.max_budget_usd), 0.20)
 
     def test_config_switches_between_opus5_and_fable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -721,6 +721,14 @@ class FableAuditTests(unittest.TestCase):
             args = fable_audit.parse_args(["--config", str(config), "--goal", "switch profile"])
         self.assertEqual(args.auditor_profile, "fable")
         self.assertEqual(args.model, "claude-fable-5")
+
+    def test_explicit_model_alias_selects_matching_profile_limits(self) -> None:
+        args = fable_audit.parse_args(
+            ["--model", "fable", "--goal", "explicit model profile", "--audit-depth", "quick"]
+        )
+        self.assertEqual(args.auditor_profile, "fable")
+        self.assertEqual(args.model, "fable")
+        self.assertEqual(args.max_budget_usd, "0.45")
 
     def test_explicit_profile_beats_model_environment_variable(self) -> None:
         previous = os.environ.get("FABLE_AUDITOR_MODEL")
@@ -803,7 +811,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertLess(quick.max_live_prompt_tokens, standard.max_live_prompt_tokens)
         self.assertLess(standard.max_live_prompt_tokens, deep.max_live_prompt_tokens)
         self.assertLess(deep.max_live_prompt_tokens, max_depth.max_live_prompt_tokens)
-        self.assertEqual(fable_max.max_budget_usd, "3.00")
+        self.assertEqual(fable_max.max_budget_usd, "4.50")
 
     def test_context_profile_summary_only_omits_git_and_file_content(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -911,6 +919,39 @@ class FableAuditTests(unittest.TestCase):
         self.assertTrue(preflight["ok"])
         self.assertTrue(any("budget" in warning.lower() for warning in preflight["warnings"]))
 
+    def test_budget_estimator_v3_accounts_for_cache_and_auxiliary_costs(self) -> None:
+        args = fable_audit.parse_args(
+            [
+                "--goal",
+                "cache-aware estimate",
+                "--audit-depth",
+                "deep",
+                "--max-budget-usd",
+                "1.50",
+            ]
+        )
+        estimate = fable_audit.budget_estimate({"estimated_prompt_tokens": 59_346}, args)
+        self.assertEqual(estimate["budget_estimator_version"], 3)
+        self.assertEqual(estimate["estimated_cache_creation_tokens"], int(59_346 * 2.10))
+        self.assertEqual(estimate["estimated_cache_read_tokens"], 59_346 * 2)
+        self.assertEqual(estimate["estimated_auxiliary_input_tokens"], int(59_346 * 1.5))
+        self.assertEqual(estimate["cache_creation_usd_per_mtok"], 10.0)
+        self.assertEqual(estimate["cache_read_usd_per_mtok"], 0.5)
+        self.assertEqual(estimate["auxiliary_input_usd_per_mtok"], 1.0)
+        self.assertGreater(estimate["recommended_budget_usd"], 1.573198)
+        self.assertEqual(estimate["budget_status"], "below_recommended")
+        components = estimate["cost_components_usd"]
+        self.assertAlmostEqual(
+            components["cache_creation_usd"],
+            estimate["estimated_cache_creation_tokens"] * 10.0 / 1_000_000,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            components["cache_read_usd"],
+            estimate["estimated_cache_read_tokens"] * 0.5 / 1_000_000,
+            places=6,
+        )
+
     def test_opus5_auto_live_blocks_when_claude_version_is_unavailable(self) -> None:
         args = fable_audit.parse_args(
             [
@@ -1004,7 +1045,7 @@ class FableAuditTests(unittest.TestCase):
                     "--hide-cwd",
                     "--preflight",
                     "--max-budget-usd",
-                    "0.80",
+                    "1.00",
                     "--emit-json-summary",
                     "--out-dir",
                     "audits",
@@ -1154,6 +1195,99 @@ class FableAuditTests(unittest.TestCase):
                 fable_audit.GLOBAL_AUDITOR_DIR = old_global
         self.assertFalse(gate["ok"])
         self.assertEqual(gate["terminal_reason"], "duplicate_packet")
+
+    def test_active_run_marker_blocks_repeat_before_history_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_dir = cwd / ".ai" / "audits" / "active-run"
+            run_dir.mkdir(parents=True)
+            args = fable_audit.parse_args(
+                [
+                    "--goal",
+                    "active duplicate",
+                    "--goal-id",
+                    "active-duplicate",
+                    "--call",
+                    "--allow-external-send",
+                    "--allow-repeat-packet",
+                ]
+            )
+            packet = {
+                "goal": "active duplicate",
+                "goal_id": "active-duplicate",
+                "git": {"omitted": True},
+                "included_files": [],
+            }
+            stats = fable_audit.packet_stats(packet, fable_audit.build_prompt(packet))
+            lease = fable_audit.acquire_active_run_marker(cwd, run_dir, packet, stats, args)
+            self.assertTrue(lease["ok"])
+            try:
+                gate = fable_audit.live_history_gate(cwd, packet, stats, args)
+                self.assertFalse(gate["ok"])
+                self.assertEqual(gate["terminal_reason"], "live_call_in_progress")
+                self.assertTrue(any("already running" in issue for issue in gate["issues"]))
+            finally:
+                fable_audit.release_active_run_marker(lease, run_dir, "completed")
+            self.assertFalse(
+                fable_audit.active_run_marker_dir(cwd, stats["packet_sha256"]).exists()
+            )
+            local_state = json.loads(
+                (run_dir / fable_audit.ACTIVE_RUN_STATE_FILE).read_text(encoding="utf-8")
+            )
+            self.assertEqual(local_state["status"], "completed")
+            self.assertEqual(local_state["terminal_reason"], "completed")
+
+    def test_live_marker_stays_active_while_local_owner_process_is_alive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            packet_sha256 = "a" * 64
+            marker_dir = fable_audit.active_run_marker_dir(cwd, packet_sha256)
+            marker_dir.mkdir(parents=True)
+            fable_audit.write_json(
+                marker_dir / "marker.json",
+                {
+                    "status": "running",
+                    "packet_sha256": packet_sha256,
+                    "hostname": fable_audit.socket.gethostname(),
+                    "owner_pid": os.getpid(),
+                    "claude_pid": None,
+                    "started_at": "2000-01-01T00:00:00+00:00",
+                    "stale_after": "2000-01-01T00:15:00+00:00",
+                },
+            )
+            state, stale = fable_audit.read_active_run_marker(cwd, packet_sha256)
+        self.assertIsNotNone(state)
+        self.assertTrue(state["process_alive"])
+        self.assertFalse(stale)
+
+    def test_stale_live_marker_is_archived_before_new_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_dir = cwd / ".ai" / "audits" / "replacement"
+            run_dir.mkdir(parents=True)
+            args = fable_audit.parse_args(["--goal", "replace stale", "--goal-id", "replace-stale"])
+            packet = {"goal": "replace stale", "goal_id": "replace-stale"}
+            stats = fable_audit.packet_stats(packet, fable_audit.build_prompt(packet))
+            marker_dir = fable_audit.active_run_marker_dir(cwd, stats["packet_sha256"])
+            marker_dir.mkdir(parents=True)
+            fable_audit.write_json(
+                marker_dir / "marker.json",
+                {
+                    "lease_id": "old",
+                    "status": "running",
+                    "packet_sha256": stats["packet_sha256"],
+                    "hostname": fable_audit.socket.gethostname(),
+                    "owner_pid": 999_999_999,
+                    "claude_pid": None,
+                    "started_at": "2000-01-01T00:00:00+00:00",
+                    "stale_after": "2000-01-01T00:15:00+00:00",
+                },
+            )
+            lease = fable_audit.acquire_active_run_marker(cwd, run_dir, packet, stats, args)
+            self.assertTrue(lease["ok"])
+            stale_markers = list(marker_dir.parent.glob(f"{stats['packet_sha256']}.stale-*.json"))
+            self.assertEqual(len(stale_markers), 1)
+            fable_audit.release_active_run_marker(lease, run_dir, "completed")
 
     def test_diff_preset_git_metadata_is_warning_not_blocker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1453,6 +1587,8 @@ class FableAuditTests(unittest.TestCase):
             fable_audit.write_send_script(run_dir, cwd, timeout_sec=600)
             send_live = (run_dir / "send-live.ps1").read_text(encoding="utf-8")
         self.assertIn("'--timeout-sec', '600'", send_live)
+        self.assertIn("Do not apply a shorter parent-shell timeout", send_live)
+        self.assertIn("live-run-state.json", send_live)
 
     def test_write_send_script_preserves_checkpoint_policy_and_uses_utf8_bom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
