@@ -1,6 +1,6 @@
 {
   "name": "frontier-audit-bridge",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "MCP server and CLI bridge for sparse frontier-model audit checkpoints.",
   "license": "MIT",
   "repository": {

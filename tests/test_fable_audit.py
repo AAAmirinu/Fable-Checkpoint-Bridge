@@ -712,7 +712,12 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(args.live_execution, "manual")
         self.assertEqual(args.max_live_prompt_tokens, 4000)
         self.assertEqual(args.max_input_chars, 12000)
-        self.assertLessEqual(float(args.max_budget_usd), 0.20)
+        self.assertEqual(args.max_budget_usd, "0.30")
+        full_quick_estimate = fable_audit.budget_estimate(
+            {"estimated_prompt_tokens": args.max_live_prompt_tokens},
+            args,
+        )
+        self.assertEqual(full_quick_estimate["budget_status"], "ok")
 
     def test_config_switches_between_opus5_and_fable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

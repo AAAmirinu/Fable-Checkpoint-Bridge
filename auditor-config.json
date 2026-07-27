@@ -21,7 +21,7 @@
           "max_diff_chars": 5000,
           "max_file_chars": 2500,
           "max_live_prompt_tokens": 4000,
-          "max_budget_usd": "0.20",
+          "max_budget_usd": "0.30",
           "output_profile": "compact",
           "timeout_sec": 120
         },
