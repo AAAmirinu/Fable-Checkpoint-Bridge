@@ -195,7 +195,7 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
                     "max_diff_chars": 5_000,
                     "max_file_chars": 2_500,
                     "max_live_prompt_tokens": 4_000,
-                    "max_budget_usd": "0.20",
+                    "max_budget_usd": "0.30",
                     "output_profile": "compact",
                 },
                 "standard": {
