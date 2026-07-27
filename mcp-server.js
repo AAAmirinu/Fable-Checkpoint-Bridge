@@ -4,6 +4,7 @@
 const { spawn } = require("child_process");
 const fs = require("fs/promises");
 const path = require("path");
+const { version: PACKAGE_VERSION } = require("./package.json");
 
 const DEFAULT_CWD =
   process.env.FRONTIER_AUDITOR_DEFAULT_CWD ||
@@ -81,7 +82,7 @@ async function route(message) {
       return {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "fable-auditor", version: "0.3.0" },
+        serverInfo: { name: "fable-auditor", version: PACKAGE_VERSION },
       };
     case "tools/list":
       return { tools: toolDefinitions() };
