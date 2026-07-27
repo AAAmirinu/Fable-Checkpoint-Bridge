@@ -81,7 +81,7 @@ async function route(message) {
       return {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "frontier-auditor", version: "0.3.0" },
+        serverInfo: { name: "fable-auditor", version: "0.3.0" },
       };
     case "tools/list":
       return { tools: toolDefinitions() };

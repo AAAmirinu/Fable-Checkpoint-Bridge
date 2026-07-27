@@ -174,6 +174,34 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(args.model, "claude-fable-5")
         self.assertEqual(global_dir, root / "legacy-global")
 
+    def test_legacy_config_environment_precedes_project_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            legacy_env_config = cwd / "legacy-env-config.json"
+            project_config = cwd / ".ai" / "frontier-auditor" / "config.json"
+            project_config.parent.mkdir(parents=True)
+            legacy_env_config.write_text(
+                json.dumps({"active_profile": "opus5"}),
+                encoding="utf-8",
+            )
+            project_config.write_text(
+                json.dumps({"active_profile": "fable"}),
+                encoding="utf-8",
+            )
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(cwd)
+                with mock.patch.dict(
+                    os.environ,
+                    {"FABLE_AUDITOR_CONFIG": str(legacy_env_config)},
+                    clear=True,
+                ):
+                    args = fable_audit.parse_args(["--goal", "legacy env precedence"])
+            finally:
+                os.chdir(previous_cwd)
+        self.assertEqual(args.auditor_config_path, str(legacy_env_config.resolve()))
+        self.assertEqual(args.auditor_profile, "opus5")
+
     def test_frontier_project_config_precedes_legacy_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
@@ -209,7 +237,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(args.auditor_config_path, str(legacy_config.resolve()))
         self.assertEqual(args.auditor_profile, "fable")
 
-    def test_mcp_server_info_reports_frontier_auditor_version_0_3_0(self) -> None:
+    def test_mcp_server_info_keeps_stable_legacy_machine_name(self) -> None:
         responses = mcp_request(
             [
                 {
@@ -222,7 +250,7 @@ class FableAuditTests(unittest.TestCase):
         )
         self.assertEqual(
             responses[1]["result"]["serverInfo"],
-            {"name": "frontier-auditor", "version": "0.3.0"},
+            {"name": "fable-auditor", "version": "0.3.0"},
         )
 
     def test_mcp_tools_list_exposes_frontier_names_and_legacy_aliases(self) -> None:
@@ -283,6 +311,214 @@ class FableAuditTests(unittest.TestCase):
             stable_preflight_result(structured_results[0]),
             stable_preflight_result(structured_results[1]),
         )
+
+    def test_frontier_and_legacy_mcp_history_aliases_are_equivalent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            fable_audit.append_jsonl(
+                cwd / ".ai" / "audits" / "index.jsonl",
+                {
+                    "run_dir": ".ai/audits/legacy-run",
+                    "terminal_reason": "completed",
+                    "requested_model": "claude-opus-5",
+                    "total_cost_usd": 0.1,
+                },
+            )
+            responses = mcp_request(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": {"cwd": str(cwd)}},
+                    }
+                    for request_id, tool_name in enumerate(
+                        ("frontier_audit_summarize_history", "fable_audit_summarize_history"),
+                        start=1,
+                    )
+                ],
+                env=test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(cwd / "global")}),
+            )
+        frontier = responses[1]["result"]["structuredContent"]
+        legacy = responses[2]["result"]["structuredContent"]
+        self.assertEqual(frontier, legacy)
+        self.assertEqual(legacy["terminal_reason"], "history_summary")
+
+    def test_frontier_and_legacy_mcp_latest_report_aliases_are_equivalent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            expected = {
+                "terminal_reason": "completed",
+                "report_path": str(cwd / ".ai" / "audits" / "legacy-run" / "report.md"),
+                "verdict": "approve",
+            }
+            fable_audit.write_json(cwd / ".ai" / "audits" / "latest-summary.json", expected)
+            responses = mcp_request(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": {"cwd": str(cwd)}},
+                    }
+                    for request_id, tool_name in enumerate(
+                        ("frontier_audit_latest_report", "fable_audit_latest_report"),
+                        start=1,
+                    )
+                ],
+                env=test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(cwd / "global")}),
+            )
+        self.assertEqual(responses[1]["result"]["structuredContent"], expected)
+        self.assertEqual(responses[2]["result"]["structuredContent"], expected)
+
+    def test_frontier_and_legacy_mcp_approval_aliases_write_equivalent_policies(self) -> None:
+        summaries = []
+        policies = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for request_id, tool_name in enumerate(
+                ("frontier_audit_approve_project", "fable_audit_approve_project"),
+                start=1,
+            ):
+                cwd = root / str(request_id)
+                cwd.mkdir()
+                responses = mcp_request(
+                    [
+                        {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "method": "tools/call",
+                            "params": {"name": tool_name, "arguments": {"cwd": str(cwd)}},
+                        }
+                    ],
+                    env=test_env({"FABLE_AUDITOR_GLOBAL_DIR": str(root / "global")}),
+                )
+                summaries.append(responses[request_id]["result"]["structuredContent"])
+                policy = json.loads(
+                    (cwd / ".ai" / "frontier-auditor" / "project-policy.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                policies.append(policy)
+        for summary in summaries:
+            self.assertEqual(summary["terminal_reason"], "project_approved")
+            self.assertTrue(summary["project_policy_approved"])
+        for policy in policies:
+            policy.pop("approved_at", None)
+            policy.pop("cwd", None)
+        self.assertEqual(policies[0], policies[1])
+
+    def test_legacy_default_global_directory_is_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            legacy = home / ".ai" / "fable-auditor"
+            legacy.mkdir(parents=True)
+            with mock.patch.object(Path, "home", return_value=home):
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    legacy_selected = fable_audit.default_global_auditor_dir()
+                    current = home / ".ai" / "frontier-auditor"
+                    current.mkdir()
+                    current_selected = fable_audit.default_global_auditor_dir()
+        self.assertEqual(legacy_selected, legacy)
+        self.assertEqual(current_selected, current)
+
+    def test_legacy_project_policy_path_is_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            legacy = cwd / ".ai" / "fable-auditor" / "project-policy.json"
+            legacy.parent.mkdir(parents=True)
+            expected = {
+                "approved": True,
+                "scope": "project",
+                "allowed_routes": ["Claude Code", "Anthropic Claude/Fable"],
+            }
+            legacy.write_text(json.dumps(expected), encoding="utf-8")
+            self.assertEqual(fable_audit.project_policy_path(cwd), legacy)
+            self.assertEqual(fable_audit.load_project_policy(cwd), expected)
+            args = fable_audit.parse_args(
+                ["--goal", "legacy policy", "--require-project-approval"]
+            )
+            fable_audit.apply_project_policy_to_args(args, cwd)
+        self.assertTrue(args.allow_external_send)
+        self.assertTrue(args.allow_git_metadata_send)
+        self.assertTrue(args.allow_file_content_send)
+        self.assertTrue(args.allow_cwd_send)
+
+    def test_legacy_mcp_python_environment_variables_drive_default_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            env = os.environ.copy()
+            for name in tuple(env):
+                if name.startswith("FRONTIER_AUDITOR_") or name.startswith("FABLE_AUDITOR_"):
+                    env.pop(name)
+            env.update(
+                {
+                    "FABLE_AUDITOR_DEFAULT_CWD": str(cwd),
+                    "FABLE_AUDITOR_PYTHON": sys.executable,
+                    "FABLE_AUDITOR_PYTHON_SCRIPT": str(MODULE_PATH),
+                    "FABLE_AUDITOR_GLOBAL_DIR": str(cwd / "global"),
+                }
+            )
+            responses = mcp_request(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fable_audit_run",
+                            "arguments": {
+                                "goal": "legacy MCP Python environment smoke",
+                                "preset": "minimal",
+                                "mode": "preflight",
+                            },
+                        },
+                    }
+                ],
+                env=env,
+            )
+        structured = responses[1]["result"]["structuredContent"]
+        self.assertEqual(structured["terminal_reason"], "preflight_ok")
+        self.assertEqual(structured["cwd"], str(cwd.resolve()))
+
+    def test_legacy_mcp_wrapper_environment_variables_drive_default_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            env = os.environ.copy()
+            for name in tuple(env):
+                if name.startswith("FRONTIER_AUDITOR_") or name.startswith("FABLE_AUDITOR_"):
+                    env.pop(name)
+            env.update(
+                {
+                    "FABLE_AUDITOR_DEFAULT_CWD": str(cwd),
+                    "FABLE_AUDITOR_SCRIPT": str(SCRIPT_PATH),
+                    "FABLE_AUDITOR_PYTHON": sys.executable,
+                    "FABLE_AUDITOR_POWERSHELL": POWERSHELL_BIN,
+                    "FABLE_AUDITOR_FORCE_POWERSHELL": "1",
+                    "FABLE_AUDITOR_GLOBAL_DIR": str(cwd / "global"),
+                }
+            )
+            responses = mcp_request(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fable_audit_run",
+                            "arguments": {
+                                "goal": "legacy MCP environment smoke",
+                                "preset": "minimal",
+                                "mode": "preflight",
+                            },
+                        },
+                    }
+                ],
+                env=env,
+            )
+        structured = responses[1]["result"]["structuredContent"]
+        self.assertEqual(structured["terminal_reason"], "preflight_ok")
+        self.assertEqual(structured["cwd"], str(cwd.resolve()))
 
     def test_redacts_common_secret_shapes(self) -> None:
         text = (

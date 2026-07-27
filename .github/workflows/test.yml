@@ -36,3 +36,35 @@ jobs:
           FRONTIER_AUDITOR_PYTHON: python
           FRONTIER_AUDITOR_POWERSHELL: pwsh
         run: python -m unittest discover -s tests
+
+  package-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build and install Python wheel
+        run: |
+          python -m pip wheel . --no-deps --wheel-dir dist
+          python -m venv .package-venv
+          .package-venv/bin/python -m pip install dist/*.whl
+          .package-venv/bin/frontier-audit --help
+          .package-venv/bin/fable-audit --help
+
+      - name: Build and install npm package
+        run: |
+          PACKAGE=$(npm pack --pack-destination dist --silent)
+          npm install --prefix .package-npm "./dist/$PACKAGE"
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' |
+            .package-npm/node_modules/.bin/frontier-auditor-mcp |
+            grep -q '"name":"fable-auditor"'
+          printf '{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}\n' |
+            .package-npm/node_modules/.bin/fable-auditor-mcp |
+            grep -q '"name":"fable-auditor"'
