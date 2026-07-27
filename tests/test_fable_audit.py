@@ -238,6 +238,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(args.auditor_profile, "fable")
 
     def test_mcp_server_info_keeps_stable_legacy_machine_name(self) -> None:
+        package_version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
         responses = mcp_request(
             [
                 {
@@ -250,7 +251,7 @@ class FableAuditTests(unittest.TestCase):
         )
         self.assertEqual(
             responses[1]["result"]["serverInfo"],
-            {"name": "fable-auditor", "version": "0.3.0"},
+            {"name": "fable-auditor", "version": package_version},
         )
 
     def test_mcp_tools_list_exposes_frontier_names_and_legacy_aliases(self) -> None:
