@@ -2746,7 +2746,7 @@ def write_send_script(
             "try {",
             "  if (-not (Test-Path -LiteralPath $BridgePython -PathType Leaf)) { throw \"Bound Python runtime not found: $BridgePython\" }",
             "  if (-not (Test-Path -LiteralPath $BridgePy -PathType Leaf)) { throw \"Bound bridge script not found: $BridgePy\" }",
-            "  & $BridgePython $BridgePy @CommonArgs",
+            "  & $BridgePython -X utf8 $BridgePy @CommonArgs",
             "  $ExitCode = $LASTEXITCODE",
             "} finally {",
             "  Pop-Location",

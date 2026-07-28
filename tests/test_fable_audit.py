@@ -1587,6 +1587,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertNotIn("Get-Command python", send_live)
         self.assertNotIn("FRONTIER_AUDITOR_PYTHON", send_live)
         self.assertIn(str(Path(fable_audit.__file__).resolve()).replace("'", "''"), send_live)
+        self.assertIn("& $BridgePython -X utf8 $BridgePy @CommonArgs", send_live)
         self.assertIn("'--live-execution', 'auto'", send_live)
         self.assertIn("[switch] $AllowPaidFable", send_live)
         self.assertIn("if ($AllowPaidFable) { $CommonArgs += '--allow-paid-fable' }", send_live)
