@@ -280,6 +280,14 @@ class FableAuditTests(unittest.TestCase):
                 "fable_audit_latest_report",
             }.issubset(names)
         )
+        frontier_run = next(
+            tool for tool in responses[1]["result"]["tools"] if tool["name"] == "frontier_audit_run"
+        )
+        self.assertEqual(
+            frontier_run["inputSchema"]["properties"]["effort"]["enum"],
+            ["low", "medium", "high", "xhigh", "max"],
+        )
+        self.assertEqual(frontier_run["inputSchema"]["properties"]["maxTurns"]["minimum"], 1)
 
     def test_frontier_and_legacy_mcp_run_aliases_return_equivalent_preflight_results(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -635,15 +643,33 @@ class FableAuditTests(unittest.TestCase):
 
     def test_compact_schema_limits_output_length(self) -> None:
         schema = fable_audit.audit_schema_for_profile("compact")
-        self.assertEqual(schema["properties"]["summary"]["maxLength"], 800)
-        self.assertEqual(schema["properties"]["findings"]["maxItems"], 5)
+        self.assertEqual(schema["properties"]["summary"]["maxLength"], 500)
+        self.assertEqual(schema["properties"]["findings"]["maxItems"], 3)
         finding_props = schema["properties"]["findings"]["items"]["properties"]
-        self.assertEqual(finding_props["title"]["maxLength"], 120)
-        self.assertEqual(finding_props["evidence"]["maxLength"], 300)
-        self.assertEqual(finding_props["recommendation"]["maxLength"], 400)
-        self.assertEqual(schema["properties"]["missing_evidence"]["maxItems"], 5)
-        self.assertEqual(schema["properties"]["next_actions"]["maxItems"], 5)
-        self.assertEqual(schema["properties"]["cost_control_notes"]["maxItems"], 5)
+        self.assertEqual(finding_props["title"]["maxLength"], 100)
+        self.assertEqual(finding_props["evidence"]["maxLength"], 200)
+        self.assertEqual(finding_props["recommendation"]["maxLength"], 240)
+        self.assertEqual(schema["properties"]["missing_evidence"]["maxItems"], 3)
+        self.assertEqual(schema["properties"]["next_actions"]["maxItems"], 3)
+        self.assertEqual(schema["properties"]["cost_control_notes"]["maxItems"], 3)
+        maximal_payload = {
+            "verdict": "request_changes",
+            "confidence": "high",
+            "summary": "s" * 500,
+            "findings": [
+                {
+                    "severity": "high",
+                    "title": "t" * 100,
+                    "evidence": "e" * 200,
+                    "recommendation": "r" * 240,
+                }
+                for _ in range(3)
+            ],
+            "missing_evidence": ["m" * 180 for _ in range(3)],
+            "next_actions": ["n" * 180 for _ in range(3)],
+            "cost_control_notes": ["c" * 180 for _ in range(3)],
+        }
+        self.assertLessEqual(len(json.dumps(maximal_payload, separators=(",", ":"))), 6_000)
 
     def test_checkpoint_schema_adds_autonomy_decision_fields(self) -> None:
         schema = fable_audit.audit_schema_for_profile("compact", "checkpoint")
@@ -715,7 +741,10 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(args.live_execution, "manual")
         self.assertEqual(args.max_live_prompt_tokens, 4000)
         self.assertEqual(args.max_input_chars, 12000)
-        self.assertEqual(args.max_budget_usd, "0.30")
+        self.assertEqual(args.max_budget_usd, "0.45")
+        self.assertEqual(args.effort, "low")
+        self.assertEqual(args.max_turns, 4)
+        self.assertEqual(args.reserved_output_tokens, 8_000)
         self.assertEqual(args.timeout_sec, 180)
         full_quick_estimate = fable_audit.budget_estimate(
             {"estimated_prompt_tokens": args.max_live_prompt_tokens},
@@ -737,7 +766,7 @@ class FableAuditTests(unittest.TestCase):
         )
         self.assertEqual(args.auditor_profile, "fable")
         self.assertEqual(args.model, "fable")
-        self.assertEqual(args.max_budget_usd, "0.45")
+        self.assertEqual(args.max_budget_usd, "0.80")
 
     def test_explicit_profile_beats_model_environment_variable(self) -> None:
         previous = os.environ.get("FABLE_AUDITOR_MODEL")
@@ -821,6 +850,10 @@ class FableAuditTests(unittest.TestCase):
         self.assertLess(standard.max_live_prompt_tokens, deep.max_live_prompt_tokens)
         self.assertLess(deep.max_live_prompt_tokens, max_depth.max_live_prompt_tokens)
         self.assertEqual(fable_max.max_budget_usd, "4.50")
+
+    def test_max_turns_rejects_zero(self) -> None:
+        with self.assertRaises(SystemExit):
+            fable_audit.parse_args(["--goal", "invalid turns", "--max-turns", "0"])
 
     def test_context_profile_summary_only_omits_git_and_file_content(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -928,7 +961,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertTrue(preflight["ok"])
         self.assertTrue(any("budget" in warning.lower() for warning in preflight["warnings"]))
 
-    def test_budget_estimator_v3_accounts_for_cache_and_auxiliary_costs(self) -> None:
+    def test_budget_estimator_v4_accounts_for_cache_and_auxiliary_costs(self) -> None:
         args = fable_audit.parse_args(
             [
                 "--goal",
@@ -940,7 +973,7 @@ class FableAuditTests(unittest.TestCase):
             ]
         )
         estimate = fable_audit.budget_estimate({"estimated_prompt_tokens": 59_346}, args)
-        self.assertEqual(estimate["budget_estimator_version"], 3)
+        self.assertEqual(estimate["budget_estimator_version"], 4)
         self.assertEqual(estimate["estimated_cache_creation_tokens"], int(59_346 * 2.10))
         self.assertEqual(estimate["estimated_cache_read_tokens"], 59_346 * 2)
         self.assertEqual(estimate["estimated_auxiliary_input_tokens"], int(59_346 * 1.5))
@@ -948,7 +981,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(estimate["cache_read_usd_per_mtok"], 0.5)
         self.assertEqual(estimate["auxiliary_input_usd_per_mtok"], 1.0)
         self.assertGreater(estimate["recommended_budget_usd"], 1.573198)
-        self.assertEqual(estimate["budget_status"], "below_recommended")
+        self.assertIn(estimate["budget_status"], {"insufficient", "below_recommended"})
         components = estimate["cost_components_usd"]
         self.assertAlmostEqual(
             components["cache_creation_usd"],
@@ -960,6 +993,46 @@ class FableAuditTests(unittest.TestCase):
             estimate["estimated_cache_read_tokens"] * 0.5 / 1_000_000,
             places=6,
         )
+
+    def test_budget_estimator_v4_calibrates_v033_quick_failure_fixture(self) -> None:
+        fixture = json.loads(
+            (ROOT / "tests" / "fixtures" / "quick_budget_failure_v033.json").read_text(encoding="utf-8")
+        )
+        args = fable_audit.parse_args(
+            [
+                "--preset",
+                "minimal",
+                "--goal",
+                "v033 failure calibration",
+                "--max-budget-usd",
+                str(fixture["configured_max_budget_usd"]),
+            ]
+        )
+        estimate = fable_audit.budget_estimate(
+            {"estimated_prompt_tokens": fixture["estimated_prompt_tokens"]},
+            args,
+        )
+        self.assertEqual(estimate["budget_estimator_version"], 4)
+        self.assertEqual(estimate["budget_status"], "insufficient")
+        self.assertGreaterEqual(estimate["reserved_output_tokens"], fixture["actual_output_tokens"])
+        self.assertGreaterEqual(
+            estimate["estimated_cache_creation_tokens"],
+            fixture["actual_cache_creation_tokens"],
+        )
+        self.assertGreaterEqual(
+            estimate["estimated_cache_read_tokens"],
+            fixture["actual_cache_read_tokens"],
+        )
+        self.assertGreaterEqual(
+            estimate["recommended_budget_usd"],
+            estimate["estimated_min_budget_usd"],
+        )
+        args.max_budget_usd = str(estimate["recommended_budget_usd"])
+        recommended = fable_audit.budget_estimate(
+            {"estimated_prompt_tokens": fixture["estimated_prompt_tokens"]},
+            args,
+        )
+        self.assertEqual(recommended["budget_status"], "ok")
 
     def test_opus5_auto_live_blocks_when_claude_version_is_unavailable(self) -> None:
         args = fable_audit.parse_args(
@@ -1030,7 +1103,13 @@ class FableAuditTests(unittest.TestCase):
                 "2.50",
             ]
         )
-        stats = {"estimated_prompt_tokens": 42_949}
+        probe_stats = {"estimated_prompt_tokens": 42_949}
+        args.max_budget_usd = "999"
+        probe = fable_audit.budget_estimate(probe_stats, args)
+        args.max_budget_usd = str(
+            round((probe["estimated_min_budget_usd"] + probe["recommended_budget_usd"]) / 2, 3)
+        )
+        stats = dict(probe_stats)
         stats["budget_estimate"] = fable_audit.budget_estimate(stats, args)
         self.assertEqual(stats["budget_estimate"]["budget_status"], "below_recommended")
         self.assertEqual(fable_audit.budget_gate_reason(stats, args), "budget_below_recommended")
@@ -1054,7 +1133,7 @@ class FableAuditTests(unittest.TestCase):
                     "--hide-cwd",
                     "--preflight",
                     "--max-budget-usd",
-                    "1.00",
+                    "3.00",
                     "--emit-json-summary",
                     "--out-dir",
                     "audits",
@@ -1204,6 +1283,56 @@ class FableAuditTests(unittest.TestCase):
                 fable_audit.GLOBAL_AUDITOR_DIR = old_global
         self.assertFalse(gate["ok"])
         self.assertEqual(gate["terminal_reason"], "duplicate_packet")
+
+    def test_history_gate_deduplicates_absolute_global_and_relative_local_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp).resolve()
+            run_dir = cwd / ".ai" / "audits" / "same-run"
+            local_index = cwd / ".ai" / "audits" / "index.jsonl"
+            old_global = fable_audit.GLOBAL_AUDITOR_DIR
+            fable_audit.GLOBAL_AUDITOR_DIR = cwd / "global"
+            common = {
+                "cwd": str(cwd),
+                "goal": "dedupe history",
+                "goal_id": "dedupe-history",
+                "packet_sha256": "old",
+                "terminal_reason": "completed",
+                "total_cost_usd": 0.10,
+            }
+            try:
+                fable_audit.append_jsonl(
+                    fable_audit.GLOBAL_AUDITOR_DIR / "global-index.jsonl",
+                    {**common, "run_dir": str(run_dir)},
+                )
+                fable_audit.append_jsonl(
+                    local_index,
+                    {**common, "run_dir": ".ai/audits/same-run"},
+                )
+                args = fable_audit.parse_args(
+                    [
+                        "--goal",
+                        "dedupe history",
+                        "--goal-id",
+                        "dedupe-history",
+                        "--max-live-calls-per-goal",
+                        "3",
+                        "--max-live-cost-per-goal-usd",
+                        "1.00",
+                        "--max-budget-usd",
+                        "0.45",
+                    ]
+                )
+                gate = fable_audit.live_history_gate(
+                    cwd,
+                    {"goal": "dedupe history", "goal_id": "dedupe-history"},
+                    {"packet_sha256": "new"},
+                    args,
+                )
+            finally:
+                fable_audit.GLOBAL_AUDITOR_DIR = old_global
+        self.assertEqual(gate["live_calls_for_goal"], 1)
+        self.assertAlmostEqual(gate["live_cost_for_goal_usd"], 0.10)
+        self.assertTrue(gate["ok"])
 
     def test_active_run_marker_blocks_repeat_before_history_is_written(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1589,6 +1718,10 @@ class FableAuditTests(unittest.TestCase):
         self.assertIn(str(Path(fable_audit.__file__).resolve()).replace("'", "''"), send_live)
         self.assertIn("& $BridgePython -X utf8 $BridgePy @CommonArgs", send_live)
         self.assertIn("'--live-execution', 'auto'", send_live)
+        self.assertIn("'--effort', $Effort", send_live)
+        self.assertIn("'--max-turns', $MaxTurns", send_live)
+        self.assertIn('[string] $Effort = "low"', send_live)
+        self.assertIn("[int] $MaxTurns = 4", send_live)
         self.assertIn("[switch] $AllowPaidFable", send_live)
         self.assertIn("if ($AllowPaidFable) { $CommonArgs += '--allow-paid-fable' }", send_live)
         self.assertEqual(send_live.count("--allow-paid-fable"), 1)
@@ -1657,9 +1790,11 @@ class FableAuditTests(unittest.TestCase):
                 "reserved_output_tokens": 8_000,
             },
             "execution_policy": {
-                "budget_estimator_version": 2,
+                "budget_estimator_version": 4,
                 "recommended_budget_floor_usd": 3.0,
                 "expected_output_tokens": 8_000,
+                "effort": "high",
+                "max_turns": 6,
                 "input_usd_per_mtok": 10,
                 "output_usd_per_mtok": 50,
                 "approval_mode": "single",
@@ -1685,6 +1820,8 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(args.audit_depth, "max")
         self.assertEqual(args.max_budget_usd, "3.00")
         self.assertEqual(args.reserved_output_tokens, 8_000)
+        self.assertEqual(args.effort, "high")
+        self.assertEqual(args.max_turns, 6)
         self.assertEqual(args.max_live_calls_per_goal, 4)
         self.assertEqual(args.max_live_cost_per_goal_usd, "6.00")
         self.assertEqual(args.decision_option, packet["checkpoint"]["options"])
@@ -1693,6 +1830,38 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(fable_audit.model_pricing(args), (10.0, 50.0))
         self.assertEqual(args.restored_expected_output_tokens, 8_000)
         self.assertEqual(fable_audit.depth_budget_floor(args), 3.0)
+
+    def test_restore_args_from_v3_migrates_to_current_output_calibration(self) -> None:
+        argv = ["--from-run-dir", "run", "--reserved-output-tokens", "2500"]
+        args = fable_audit.parse_args(argv)
+        packet = {
+            "goal": "legacy quick budget",
+            "requested_model": "claude-opus-5",
+            "audit_kind": "review",
+            "audit_depth": "quick",
+            "context_profile": "summary-only",
+            "output_profile": "compact",
+            "limits": {
+                "max_budget_usd": "0.30",
+                "reserved_output_tokens": 2_500,
+            },
+            "execution_policy": {
+                "budget_estimator_version": 3,
+                "recommended_budget_floor_usd": 0.30,
+                "expected_output_tokens": 2_000,
+                "input_usd_per_mtok": 5,
+                "output_usd_per_mtok": 25,
+            },
+        }
+        fable_audit.restore_args_from_run(args, packet, None, argv)
+        estimate = fable_audit.budget_estimate({"estimated_prompt_tokens": 1_028}, args)
+        self.assertEqual(args.audit_depth, "quick")
+        self.assertEqual(args.effort, "low")
+        self.assertEqual(args.max_turns, 4)
+        self.assertEqual(args.reserved_output_tokens, 8_000)
+        self.assertFalse(hasattr(args, "restored_expected_output_tokens"))
+        self.assertFalse(hasattr(args, "restored_budget_floor_usd"))
+        self.assertNotEqual(estimate["budget_status"], "ok")
 
     def test_manual_live_execution_never_invokes_claude(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2221,11 +2390,12 @@ class FableAuditTests(unittest.TestCase):
             )
             fake_process = FakeProcess()
             with (
-                mock.patch.object(fable_audit.subprocess, "Popen", return_value=fake_process),
+                mock.patch.object(fable_audit.subprocess, "Popen", return_value=fake_process) as popen_mock,
                 mock.patch.object(fable_audit, "terminate_tree"),
                 mock.patch.object(fable_audit, "process_is_alive", return_value=False),
             ):
                 result = fable_audit.run_claude(args, "prompt", run_dir)
+            command = popen_mock.call_args.args[0]
             stdout = (run_dir / "claude_stdout.txt").read_text(encoding="utf-8")
             stderr = (run_dir / "claude_stderr.txt").read_text(encoding="utf-8")
 
@@ -2236,6 +2406,11 @@ class FableAuditTests(unittest.TestCase):
         self.assertIn("partial stderr", stderr)
         self.assertIn("forced termination", stderr)
         self.assertTrue(fake_process.killed)
+        self.assertEqual(command[command.index("--effort") + 1], "low")
+        self.assertEqual(command[command.index("--max-turns") + 1], "4")
+        system_prompt = command[command.index("--system-prompt") + 1]
+        self.assertIn("read-only structured audit engine", system_prompt)
+        self.assertLess(len(system_prompt), 500)
 
     def test_structured_output_failure_flags_parse_error_and_errors(self) -> None:
         self.assertTrue(fable_audit.has_structured_output_failure({"parse_error": "bad json"}))
@@ -2496,6 +2671,8 @@ class FableAuditTests(unittest.TestCase):
                         "goal": "mcp cwd include",
                         "preset": "minimal",
                         "auditDepth": "quick",
+                        "effort": "medium",
+                        "maxTurns": 2,
                         "model": "fable",
                         "mode": "preflight",
                         "cwd": str(cwd),
@@ -2518,6 +2695,8 @@ class FableAuditTests(unittest.TestCase):
             structured = response["result"]["structuredContent"]
             packet = json.loads(Path(structured["packet_path"]).read_text(encoding="utf-8"))
         self.assertEqual(structured["terminal_reason"], "preflight_ok")
+        self.assertEqual(structured["effort"], "medium")
+        self.assertEqual(structured["max_turns"], 2)
         self.assertEqual(packet["included_files"][0]["path"], "evidence.txt")
         self.assertIn("relative evidence", packet["included_files"][0]["content"])
 

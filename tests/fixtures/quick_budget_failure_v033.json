@@ -1,0 +1,17 @@
+{
+  "fixture_version": 1,
+  "source_version": "0.3.3",
+  "audit_depth": "quick",
+  "output_profile": "compact",
+  "estimated_prompt_tokens": 1028,
+  "configured_max_budget_usd": 0.3,
+  "estimated_output_tokens_v3": 2000,
+  "reserved_output_tokens_v3": 2500,
+  "actual_output_tokens": 7423,
+  "actual_cache_creation_tokens": 12301,
+  "actual_cache_read_tokens": 16829,
+  "actual_cost_usd": 0.3184025,
+  "terminal_reason": "max_budget",
+  "structured_output_status": "malformed",
+  "structured_verdict_available": false
+}

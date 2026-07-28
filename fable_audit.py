@@ -74,10 +74,10 @@ AUDIT_SCHEMA: dict[str, Any] = {
             "enum": ["approve", "request_changes", "blocked", "needs_more_evidence"],
         },
         "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-        "summary": {"type": "string", "maxLength": 800},
+        "summary": {"type": "string", "maxLength": 500},
         "findings": {
             "type": "array",
-            "maxItems": 5,
+            "maxItems": 3,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -87,26 +87,26 @@ AUDIT_SCHEMA: dict[str, Any] = {
                         "type": "string",
                         "enum": ["critical", "high", "medium", "low"],
                     },
-                    "title": {"type": "string", "maxLength": 120},
-                    "evidence": {"type": "string", "maxLength": 300},
-                    "recommendation": {"type": "string", "maxLength": 400},
+                    "title": {"type": "string", "maxLength": 100},
+                    "evidence": {"type": "string", "maxLength": 200},
+                    "recommendation": {"type": "string", "maxLength": 240},
                 },
             },
         },
         "missing_evidence": {
             "type": "array",
-            "items": {"type": "string", "maxLength": 300},
-            "maxItems": 5,
+            "items": {"type": "string", "maxLength": 180},
+            "maxItems": 3,
         },
         "next_actions": {
             "type": "array",
-            "items": {"type": "string", "maxLength": 300},
-            "maxItems": 5,
+            "items": {"type": "string", "maxLength": 180},
+            "maxItems": 3,
         },
         "cost_control_notes": {
             "type": "array",
-            "items": {"type": "string", "maxLength": 300},
-            "maxItems": 5,
+            "items": {"type": "string", "maxLength": 180},
+            "maxItems": 3,
         },
     },
 }
@@ -129,6 +129,8 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_live_prompt_tokens": 2_000,
         "max_budget_usd": "0.45",
         "output_profile": "compact",
+        "effort": "low",
+        "max_turns": 4,
         "timeout_sec": 180,
     },
     "standard": {
@@ -138,6 +140,8 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_live_prompt_tokens": 8_000,
         "max_budget_usd": "0.80",
         "output_profile": "compact",
+        "effort": "low",
+        "max_turns": 4,
         "timeout_sec": 180,
     },
     "deep": {
@@ -147,6 +151,8 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_live_prompt_tokens": 30_000,
         "max_budget_usd": "2.50",
         "output_profile": "standard",
+        "effort": "high",
+        "max_turns": 6,
         "timeout_sec": 300,
     },
     "max": {
@@ -156,15 +162,32 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_live_prompt_tokens": 60_000,
         "max_budget_usd": "4.50",
         "output_profile": "standard",
+        "effort": "max",
+        "max_turns": 8,
         "timeout_sec": 600,
     },
 }
 
-EXPECTED_OUTPUT_TOKENS_BY_DEPTH = {
-    "quick": 2_000,
-    "standard": 4_000,
-    "deep": 8_000,
-    "max": 12_000,
+EXPECTED_OUTPUT_TOKENS_BY_DEPTH_PROFILE = {
+    ("quick", "compact"): 6_000,
+    ("quick", "standard"): 8_000,
+    ("standard", "compact"): 8_000,
+    ("standard", "standard"): 12_000,
+    ("deep", "compact"): 12_000,
+    ("deep", "standard"): 18_000,
+    ("max", "compact"): 18_000,
+    ("max", "standard"): 30_000,
+}
+
+RESERVED_OUTPUT_TOKENS_BY_DEPTH_PROFILE = {
+    ("quick", "compact"): 8_000,
+    ("quick", "standard"): 10_000,
+    ("standard", "compact"): 12_000,
+    ("standard", "standard"): 16_000,
+    ("deep", "compact"): 16_000,
+    ("deep", "standard"): 24_000,
+    ("max", "compact"): 24_000,
+    ("max", "standard"): 40_000,
 }
 
 ACTIVE_RUN_MARKER_DIR = ".active-runs"
@@ -195,16 +218,18 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
                     "max_diff_chars": 5_000,
                     "max_file_chars": 2_500,
                     "max_live_prompt_tokens": 4_000,
-                    "max_budget_usd": "0.30",
+                    "max_budget_usd": "0.45",
                     "output_profile": "compact",
+                    "effort": "low",
                 },
                 "standard": {
                     "max_input_chars": 80_000,
                     "max_diff_chars": 30_000,
                     "max_file_chars": 12_000,
                     "max_live_prompt_tokens": 24_000,
-                    "max_budget_usd": "0.35",
+                    "max_budget_usd": "0.80",
                     "output_profile": "compact",
+                    "effort": "low",
                 },
                 "deep": {
                     "max_input_chars": 240_000,
@@ -213,6 +238,7 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
                     "max_live_prompt_tokens": 70_000,
                     "max_budget_usd": "2.25",
                     "output_profile": "standard",
+                    "effort": "high",
                 },
                 "max": {
                     "max_input_chars": 600_000,
@@ -221,6 +247,7 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
                     "max_live_prompt_tokens": 170_000,
                     "max_budget_usd": "6.00",
                     "output_profile": "standard",
+                    "effort": "max",
                 },
             },
         },
@@ -229,7 +256,12 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
             "role": "direction_and_long_horizon_auditor",
             "input_usd_per_mtok": 10.0,
             "output_usd_per_mtok": 50.0,
-            "depth_overrides": AUDIT_DEPTH_DEFAULTS,
+            "depth_overrides": {
+                "quick": {**AUDIT_DEPTH_DEFAULTS["quick"], "max_budget_usd": "0.80"},
+                "standard": {**AUDIT_DEPTH_DEFAULTS["standard"], "max_budget_usd": "1.25"},
+                "deep": dict(AUDIT_DEPTH_DEFAULTS["deep"]),
+                "max": dict(AUDIT_DEPTH_DEFAULTS["max"]),
+            },
         },
     },
 }
@@ -305,6 +337,13 @@ def cap_text(text: str, max_chars: int, label: str) -> str:
         + f"\n\n[... truncated {len(text) - max_chars} chars from {label} ...]\n\n"
         + text[-tail:]
     )
+
+
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("value must be at least 1")
+    return parsed
 
 
 def capped_items(items: list[str], max_items: int, max_total_chars: int, label: str) -> list[str]:
@@ -452,9 +491,11 @@ def build_packet(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
             "reserved_output_tokens": args.reserved_output_tokens,
         },
         "execution_policy": {
-            "budget_estimator_version": 3,
+            "budget_estimator_version": 4,
             "recommended_budget_floor_usd": depth_budget_floor(args),
-            "expected_output_tokens": EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500),
+            "expected_output_tokens": expected_output_tokens(args.audit_depth, args.output_profile),
+            "effort": args.effort,
+            "max_turns": args.max_turns,
             "input_usd_per_mtok": input_rate,
             "output_usd_per_mtok": output_rate,
             "approval_mode": args.approval_mode,
@@ -468,7 +509,7 @@ def build_packet(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
             "do_not_modify_files": True,
             "do_not_request_full_repo_dump": True,
             "prefer_minimal_followup_snippets": True,
-            "max_findings": 5 if args.output_profile == "compact" else 8,
+            "max_findings": 3 if args.output_profile == "compact" else 6,
         },
     }
     if args.audit_kind == "checkpoint":
@@ -534,6 +575,18 @@ def build_prompt(packet: dict[str, Any]) -> str:
         "- If the packet is insufficient, use verdict \"needs_more_evidence\" and ask for the smallest extra snippets needed.",
         "- Include cost_control_notes explaining how Codex can avoid another expensive auditor call.",
     ]
+    if packet.get("output_profile") == "compact":
+        lines.extend(
+            [
+                "",
+                "Hard compact output contract:",
+                "- Decide briefly and make one schema-conforming response. Do not restate the packet or narrate analysis.",
+                "- Put verdict, confidence, and summary first; preserve the required JSON envelope before optional detail.",
+                "- Use at most 3 findings and 3 items in each list.",
+                "- Keep summary within 500 characters, evidence within 200, and recommendations within 240.",
+                "- Omit low-value observations. If there is no actionable finding, return an empty findings array.",
+            ]
+        )
     if packet.get("auditor_objective") == "delivery_efficiency_auditor":
         lines.extend(
             [
@@ -1023,6 +1076,10 @@ def apply_audit_depth(args: argparse.Namespace, argv: list[str]) -> None:
         args.timeout_sec = defaults["timeout_sec"]
     if args.output_profile is None:
         args.output_profile = defaults["output_profile"]
+    if args.effort is None:
+        args.effort = str(defaults.get("effort") or "medium")
+    if not flag_present(argv, "--max-turns"):
+        args.max_turns = int(defaults.get("max_turns") or 4)
     if not flag_present(argv, "--reserved-output-tokens"):
         args.reserved_output_tokens = default_reserved_output_tokens(args.audit_depth, args.output_profile)
 
@@ -1068,11 +1125,18 @@ def model_pricing(args: argparse.Namespace) -> tuple[float, float]:
     return 5.0, 25.0
 
 
+def expected_output_tokens(audit_depth: str, output_profile: str) -> int:
+    return EXPECTED_OUTPUT_TOKENS_BY_DEPTH_PROFILE.get(
+        (audit_depth, output_profile),
+        EXPECTED_OUTPUT_TOKENS_BY_DEPTH_PROFILE[("standard", "compact")],
+    )
+
+
 def default_reserved_output_tokens(audit_depth: str, output_profile: str) -> int:
-    expected = EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(audit_depth, 2_500)
-    if output_profile == "compact":
-        return max(1_000, int(expected * 0.7))
-    return expected
+    return RESERVED_OUTPUT_TOKENS_BY_DEPTH_PROFILE.get(
+        (audit_depth, output_profile),
+        RESERVED_OUTPUT_TOKENS_BY_DEPTH_PROFILE[("standard", "compact")],
+    )
 
 
 def depth_budget_floor(args: argparse.Namespace) -> float:
@@ -1089,9 +1153,9 @@ def depth_budget_floor(args: argparse.Namespace) -> float:
 
 def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     prompt_tokens = int(stats.get("estimated_prompt_tokens") or 0)
-    expected_output_tokens = int(
+    expected_tokens = int(
         getattr(args, "restored_expected_output_tokens", None)
-        or EXPECTED_OUTPUT_TOKENS_BY_DEPTH.get(args.audit_depth, 2_500)
+        or expected_output_tokens(args.audit_depth, getattr(args, "output_profile", "compact"))
     )
     reserved_output_tokens = int(
         getattr(args, "reserved_output_tokens", None)
@@ -1102,9 +1166,9 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
     cache_creation_rate = input_rate * 2.0
     cache_read_rate = input_rate * 0.1
     auxiliary_input_rate = 1.0
-    minimum_cache_creation_tokens = prompt_tokens + 6_000
-    expected_cache_creation_tokens = max(int(prompt_tokens * 2.10), prompt_tokens + 8_000)
-    expected_cache_read_tokens = max(prompt_tokens * 2, prompt_tokens + 8_000)
+    minimum_cache_creation_tokens = prompt_tokens + 10_000
+    expected_cache_creation_tokens = max(int(prompt_tokens * 2.10), prompt_tokens + 12_000)
+    expected_cache_read_tokens = max(prompt_tokens * 2, prompt_tokens + 16_000)
     expected_auxiliary_input_tokens = int(prompt_tokens * 1.5)
     raw_minimum = (
         prompt_tokens * input_rate
@@ -1116,27 +1180,27 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
         prompt_tokens * input_rate
         + expected_cache_creation_tokens * cache_creation_rate
         + expected_cache_read_tokens * cache_read_rate
-        + expected_output_tokens * output_rate
+        + expected_tokens * output_rate
         + expected_auxiliary_input_tokens * auxiliary_input_rate
     ) / 1_000_000
     cost_components = {
         "primary_input_usd": round(prompt_tokens * input_rate / 1_000_000, 6),
         "cache_creation_usd": round(expected_cache_creation_tokens * cache_creation_rate / 1_000_000, 6),
         "cache_read_usd": round(expected_cache_read_tokens * cache_read_rate / 1_000_000, 6),
-        "primary_output_usd": round(expected_output_tokens * output_rate / 1_000_000, 6),
+        "primary_output_usd": round(expected_tokens * output_rate / 1_000_000, 6),
         "auxiliary_input_usd": round(
             expected_auxiliary_input_tokens * auxiliary_input_rate / 1_000_000,
             6,
         ),
         "raw_expected_total_usd": round(raw_expected, 6),
     }
-    # Claude Code uses a 1-hour cache, repeated structured-output turns, and a
-    # small Haiku routing pass. Keep the estimate explicit so telemetry can
-    # calibrate these multipliers without changing the public interface.
+    # Claude Code bills cumulative reasoning/schema turns, cache traffic, and a
+    # small Haiku routing pass. The additive cache floors and output reserve are
+    # calibrated from the checked-in 0.3.3 quick-budget failure fixture.
     minimum = 0.03 + raw_minimum * 1.05
     scaled_budget = 0.05 + raw_expected * 1.10
-    recommended = max(depth_budget, scaled_budget)
     minimum = max(DEFAULT_OPUS_FABLE_MIN_BUDGET_USD, minimum)
+    recommended = max(depth_budget, scaled_budget, minimum)
     max_budget = parse_usd(getattr(args, "max_budget_usd", 0))
     if max_budget <= 0:
         budget_status = "unknown"
@@ -1147,10 +1211,10 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
     else:
         budget_status = "ok"
     return {
-        "budget_estimator_version": 3,
+        "budget_estimator_version": 4,
         "estimated_min_budget_usd": round(minimum, 3),
         "recommended_budget_usd": round(recommended, 3),
-        "expected_output_tokens": expected_output_tokens,
+        "expected_output_tokens": expected_tokens,
         "reserved_output_tokens": reserved_output_tokens,
         "estimated_total_tokens_with_reserve": prompt_tokens + reserved_output_tokens,
         "estimated_cache_creation_tokens": expected_cache_creation_tokens,
@@ -1166,6 +1230,7 @@ def budget_estimate(stats: dict[str, Any], args: argparse.Namespace) -> dict[str
         "cache_creation_prompt_multiplier": 2.10,
         "cache_read_prompt_multiplier": 2.0,
         "auxiliary_input_prompt_multiplier": 1.5,
+        "calibration_source": "quick_budget_failure_v033",
         "cost_components_usd": cost_components,
     }
 
@@ -1179,7 +1244,7 @@ def budget_gate_reason(stats: dict[str, Any], args: argparse.Namespace) -> str:
     estimate = stats.get("budget_estimate") or {}
     if estimate.get("budget_status") == "insufficient":
         return "budget_reserve_insufficient"
-    if args.audit_depth in {"deep", "max"} and estimate.get("budget_status") == "below_recommended":
+    if estimate.get("budget_status") == "below_recommended":
         return "budget_below_recommended"
     return ""
 
@@ -1350,12 +1415,14 @@ def audit_schema_for_profile(output_profile: str, audit_kind: str = "review") ->
     else:
         schema = json.loads(json.dumps(AUDIT_SCHEMA))
         schema["properties"]["summary"]["maxLength"] = 1200
-        schema["properties"]["findings"]["maxItems"] = 8
+        schema["properties"]["findings"]["maxItems"] = 6
         finding_props = schema["properties"]["findings"]["items"]["properties"]
+        finding_props["title"]["maxLength"] = 120
         finding_props["evidence"]["maxLength"] = 500
         finding_props["recommendation"]["maxLength"] = 600
         for key in ("missing_evidence", "next_actions", "cost_control_notes"):
-            schema["properties"][key]["maxItems"] = 8
+            schema["properties"][key]["maxItems"] = 6
+            schema["properties"][key]["items"]["maxLength"] = 300
     if audit_kind == "checkpoint":
         rationale_len = 500 if output_profile == "compact" else 800
         schema["required"].extend(
@@ -1787,6 +1854,8 @@ def build_run_summary(
         "conversation_omitted_turns": (packet.get("conversation_context") or {}).get("omitted_turns", 0),
         "approval_mode": args.approval_mode,
         "output_profile": args.output_profile,
+        "effort": args.effort,
+        "max_turns": args.max_turns,
         "requested_model": telemetry.get("requested_model", args.model),
         "expected_primary_model": telemetry.get("expected_primary_model", expected_primary_model(args.model)),
         "actual_primary_models": telemetry.get("actual_primary_models", []),
@@ -2100,7 +2169,16 @@ def history_rows_for_cwd(cwd: Path) -> list[dict[str, Any]]:
         row_cwd = row.get("cwd")
         if row_cwd and str(row_cwd) != str(cwd):
             continue
-        key = str(row.get("run_dir") or row.get("report_path") or id(row))
+        raw_path = row.get("run_dir") or row.get("report_path")
+        if raw_path:
+            candidate = Path(str(raw_path))
+            if not candidate.is_absolute():
+                candidate = cwd / candidate
+            if row.get("report_path") and not row.get("run_dir"):
+                candidate = candidate.parent
+            key = os.path.normcase(str(candidate.resolve()))
+        else:
+            key = str(row.get("finalization_id") or id(row))
         deduped[key] = row
     return list(deduped.values())
 
@@ -2415,6 +2493,8 @@ def write_report(
         f"| Paid Fable opt-in required | {is_fable_model(args.model)} |",
         f"| Paid Fable opt-in granted | {bool(getattr(args, 'allow_paid_fable', False))} |",
         f"| Approval mode | {getattr(args, 'approval_mode', 'single')} |",
+        f"| Effort | {getattr(args, 'effort', 'medium')} |",
+        f"| Max turns | {getattr(args, 'max_turns', 4)} |",
         f"| Fallback status | {telemetry.get('fallback_status', 'unknown')} |",
         f"| Requested model | {telemetry.get('requested_model', args.model)} |",
         f"| Expected primary model | {telemetry.get('expected_primary_model', expected_primary_model(args.model))} |",
@@ -2665,8 +2745,10 @@ def write_send_script(
     approval_mode: str = "single",
     max_live_prompt_tokens: int = 4_000,
     model: str = "claude-opus-5",
-    budget: str = "0.30",
+    budget: str = "0.45",
     timeout_sec: int = 180,
+    effort: str = "low",
+    max_turns: int = 4,
     reserved_output_tokens: int | None = None,
     max_live_calls_per_goal: int = 3,
     max_live_cost_per_goal_usd: str = "6.00",
@@ -2695,6 +2777,7 @@ def write_send_script(
     approval = approval_mode.replace("'", "''")
     default_model = model.replace("'", "''")
     default_budget = str(budget).replace("'", "''")
+    default_effort = effort.replace("'", "''")
     common_args = [
         "  '--from-run-dir', $RunDir,",
         "  '--model', $Model,",
@@ -2705,6 +2788,8 @@ def write_send_script(
         "  '--approval-mode', $ApprovalMode,",
         "  '--live-execution', 'auto',",
         "  '--max-budget-usd', $Budget,",
+        "  '--effort', $Effort,",
+        "  '--max-turns', $MaxTurns,",
         f"  '--timeout-sec', '{int(timeout_sec)}',",
         "  '--max-live-prompt-tokens', $MaxLivePromptTokens,",
         f"  '--max-live-calls-per-goal', {shell_quote_single(max_live_calls_per_goal)},",
@@ -2729,7 +2814,7 @@ def write_send_script(
     common_args.extend(["  '--allow-external-send',", "  '--call'"])
     script = "\n".join(
         [
-            f'param([string] $Model = "{default_model}", [string] $Budget = "{default_budget}", [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens}, [switch] $AllowPaidFable)',
+            f'param([string] $Model = "{default_model}", [string] $Budget = "{default_budget}", [string] $Effort = "{default_effort}", [int] $MaxTurns = {int(max_turns)}, [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens}, [switch] $AllowPaidFable)',
             "$ErrorActionPreference = \"Stop\"",
             f"$ProjectRoot = '{project_root}'",
             f"$BridgePython = '{bridge_python}'",
@@ -2781,6 +2866,19 @@ def process_output_text(value: Any) -> str:
     return str(value or "")
 
 
+def auditor_system_prompt(args: argparse.Namespace) -> str:
+    contract = (
+        "Return exactly one JSON object through the provided schema. Decide briefly, do not restate "
+        "the packet, and preserve the required verdict envelope before optional detail."
+        if args.output_profile == "compact"
+        else "Return exactly one evidence-grounded JSON object through the provided schema."
+    )
+    return (
+        "You are a read-only structured audit engine. Do not modify files, use tools, or take over implementation. "
+        f"{contract}"
+    )
+
+
 def run_claude(
     args: argparse.Namespace,
     prompt: str,
@@ -2829,11 +2927,18 @@ def run_claude(
 
     claude_bin = shutil.which(args.claude_bin) or args.claude_bin
     schema = json.dumps(audit_schema_for_profile(args.output_profile, args.audit_kind), ensure_ascii=False, separators=(",", ":"))
+    system_prompt = auditor_system_prompt(args)
     cmd = [
         claude_bin,
         "-p",
         "--model",
         args.model,
+        "--effort",
+        args.effort,
+        "--max-turns",
+        str(args.max_turns),
+        "--system-prompt",
+        system_prompt,
         "--max-budget-usd",
         str(args.max_budget_usd),
         "--output-format",
@@ -2920,6 +3025,12 @@ def run_claude(
             "[prompt supplied via stdin; see prompt.md]",
             "--model",
             args.model,
+            "--effort",
+            args.effort,
+            "--max-turns",
+            str(args.max_turns),
+            "--system-prompt",
+            "[read-only structured auditor prompt]",
             "--max-budget-usd",
             str(args.max_budget_usd),
             "--output-format",
@@ -2944,6 +3055,9 @@ def run_claude(
         "started_at": started_at.isoformat(),
         "completed_at": completed_at.isoformat(),
         "duration_sec": (completed_at - started_at).total_seconds(),
+        "effort": args.effort,
+        "max_turns": args.max_turns,
+        "system_prompt_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
     }
     (run_dir / "claude_stdout.txt").write_text(stdout, encoding="utf-8", errors="replace")
     (run_dir / "claude_stderr.txt").write_text(stderr, encoding="utf-8", errors="replace")
@@ -3052,6 +3166,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--timeout-sec", type=int, default=180)
+    parser.add_argument(
+        "--effort",
+        choices=["low", "medium", "high", "xhigh", "max"],
+        help="Claude reasoning effort. Defaults by audit depth; quick and standard use low.",
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=positive_int,
+        help="Maximum Claude agentic turns. Defaults by audit depth.",
+    )
     parser.add_argument("--claude-bin", default=os.environ.get("CLAUDE_BIN", "claude"))
     parser.add_argument("--permission-mode", default="dontAsk")
     parser.add_argument("--tools", default="", help='Claude tools list. Empty string disables tools.')
@@ -3147,16 +3271,34 @@ def restore_args_from_run(
         args.auditor_profile_settings = profile
         args.profile_depth_defaults = profile.get("depth_overrides") if isinstance(profile.get("depth_overrides"), dict) else {}
 
+    packet_execution = packet.get("execution_policy") if isinstance(packet.get("execution_policy"), dict) else {}
     scalar_settings = (
         ("--model", "model", packet.get("requested_model")),
         ("--audit-kind", "audit_kind", packet.get("audit_kind")),
         ("--audit-depth", "audit_depth", packet.get("audit_depth")),
         ("--context-profile", "context_profile", packet.get("context_profile")),
         ("--output-profile", "output_profile", packet.get("output_profile")),
+        ("--effort", "effort", packet_execution.get("effort")),
     )
     for flag, attribute, value in scalar_settings:
         if value not in (None, "") and not flag_present(argv, flag):
             setattr(args, attribute, value)
+    needs_current_effort = not packet_execution.get("effort") and not flag_present(argv, "--effort")
+    needs_current_max_turns = not packet_execution.get("max_turns") and not flag_present(argv, "--max-turns")
+    if needs_current_effort or needs_current_max_turns:
+        current_depth_defaults = dict(AUDIT_DEPTH_DEFAULTS.get(args.audit_depth, AUDIT_DEPTH_DEFAULTS["standard"]))
+        profile_depth_defaults = getattr(args, "profile_depth_defaults", {})
+        profile_depth = (
+            profile_depth_defaults.get(args.audit_depth)
+            if isinstance(profile_depth_defaults, dict)
+            else None
+        )
+        if isinstance(profile_depth, dict):
+            current_depth_defaults.update(profile_depth)
+    if needs_current_effort:
+        args.effort = str(current_depth_defaults.get("effort") or "medium")
+    if needs_current_max_turns:
+        args.max_turns = int(current_depth_defaults.get("max_turns") or 4)
 
     if packet.get("goal") and not args.goal:
         args.goal = str(packet.get("goal"))
@@ -3164,26 +3306,36 @@ def restore_args_from_run(
         args.goal_id = str(packet.get("goal_id"))
 
     limits = packet.get("limits") if isinstance(packet.get("limits"), dict) else {}
+    packet_estimator_version = int(packet_execution.get("budget_estimator_version") or 0)
     limit_settings = (
         ("--max-input-chars", "max_input_chars", limits.get("max_input_chars")),
         ("--max-diff-chars", "max_diff_chars", limits.get("max_diff_chars")),
         ("--max-file-chars", "max_file_chars", limits.get("max_file_chars")),
         ("--max-live-prompt-tokens", "max_live_prompt_tokens", limits.get("max_live_prompt_tokens")),
         ("--max-budget-usd", "max_budget_usd", limits.get("max_budget_usd")),
-        ("--reserved-output-tokens", "reserved_output_tokens", limits.get("reserved_output_tokens")),
+        (
+            "--reserved-output-tokens",
+            "reserved_output_tokens",
+            limits.get("reserved_output_tokens") if packet_estimator_version >= 4 else None,
+        ),
     )
     for flag, attribute, value in limit_settings:
         if value not in (None, "") and not flag_present(argv, flag):
             setattr(args, attribute, value)
+    if packet_estimator_version < 4:
+        args.reserved_output_tokens = max(
+            int(args.reserved_output_tokens or 0),
+            default_reserved_output_tokens(args.audit_depth, args.output_profile),
+        )
 
-    execution = packet.get("execution_policy") if isinstance(packet.get("execution_policy"), dict) else {}
+    execution = packet_execution
     restored_input_rate = parse_usd(execution.get("input_usd_per_mtok"))
     restored_output_rate = parse_usd(execution.get("output_usd_per_mtok"))
     if restored_input_rate > 0 and restored_output_rate > 0:
         args.restored_model_pricing = (restored_input_rate, restored_output_rate)
-    if parse_usd(execution.get("expected_output_tokens")) > 0:
+    if packet_estimator_version >= 4 and parse_usd(execution.get("expected_output_tokens")) > 0:
         args.restored_expected_output_tokens = int(execution["expected_output_tokens"])
-    if parse_usd(execution.get("recommended_budget_floor_usd")) > 0:
+    if packet_estimator_version >= 4 and parse_usd(execution.get("recommended_budget_floor_usd")) > 0:
         args.restored_budget_floor_usd = parse_usd(execution["recommended_budget_floor_usd"])
     old_history_gate = (existing_stats or {}).get("history_gate")
     if not isinstance(old_history_gate, dict):
@@ -3191,6 +3343,7 @@ def restore_args_from_run(
     execution_settings = (
         ("--approval-mode", "approval_mode", execution.get("approval_mode")),
         ("--timeout-sec", "timeout_sec", execution.get("timeout_sec")),
+        ("--max-turns", "max_turns", execution.get("max_turns")),
         (
             "--max-live-calls-per-goal",
             "max_live_calls_per_goal",
@@ -3290,6 +3443,8 @@ def main(argv: list[str]) -> int:
     stats.update(preflight.get("stats", {}))
     stats["goal_id"] = goal_id_for(packet, args)
     stats["audit_kind"] = args.audit_kind
+    stats["effort"] = args.effort
+    stats["max_turns"] = args.max_turns
     history_gate = live_history_gate(cwd, packet, stats, args)
     stats["history_gate"] = history_gate
     preflight["warnings"].extend(history_gate.get("warnings", []))
@@ -3325,6 +3480,8 @@ def main(argv: list[str]) -> int:
         args.model,
         str(args.max_budget_usd),
         args.timeout_sec,
+        args.effort,
+        args.max_turns,
         args.reserved_output_tokens,
         args.max_live_calls_per_goal,
         str(args.max_live_cost_per_goal_usd),
@@ -3346,6 +3503,8 @@ def main(argv: list[str]) -> int:
     print(f"Prompt chars: {stats['prompt_chars']} (~{stats['estimated_prompt_tokens']} tokens)")
     print(f"Prompt sha256: {stats['prompt_sha256']}")
     print(f"Audit depth: {args.audit_depth}")
+    print(f"Effort: {args.effort}")
+    print(f"Max turns: {args.max_turns}")
     print(f"Context profile: {args.context_profile}")
     print(f"Approval mode: {args.approval_mode}")
     if stats.get("budget_estimate"):
