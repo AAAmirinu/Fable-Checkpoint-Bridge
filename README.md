@@ -198,7 +198,9 @@ script. Project live-send approval never substitutes for this per-run opt-in.
 The Opus 5 profile uses the official `claude-opus-5` model ID and public API
 rates of `$5/MTok` input and `$25/MTok` output. Fable uses `$10/MTok` input and
 `$50/MTok` output. Opus therefore receives larger context limits at comparable
-budget levels while output remains bounded by the audit schema.
+budget levels. The final JSON is bounded by the audit schema; cumulative
+reasoning/schema-turn tokens are controlled separately by depth-specific
+`--effort`, a minimal auditor system prompt, and conservative budget reserves.
 
 These defaults follow Anthropic's [model overview](https://platform.claude.com/docs/en/about-claude/models/overview),
 [pricing](https://platform.claude.com/docs/en/about-claude/pricing), and
@@ -289,7 +291,7 @@ only for the individual run you intend to pay for:
 & '.ai\audits\20260707-120000-audit-this-pr\send-live.ps1' -AllowPaidFable
 ```
 
-Fable `max` depth defaults to a `$3.00` ceiling. This is intentionally more
+Fable `max` depth defaults to a `$4.50` ceiling. This is intentionally more
 conservative than raw primary-model token pricing because real MAX runs can
 also report auxiliary-model work and structured-output overhead. Always use
 the packet's displayed estimate for the current context; lower the budget
@@ -335,10 +337,17 @@ Presets decide what kind of context is included:
 
 Audit depth controls budget, limits, timeout, and output profile:
 
-- `quick`: recurring lightweight advice.
-- `standard`: normal implementation/design audit.
-- `deep`: important decisions with broader context.
-- `max`: high-cost design or research turning points.
+- `quick`: recurring lightweight advice, compact output, low effort, 4 turns, Opus `$0.45` default.
+- `standard`: normal implementation/design audit, compact output, low effort, 4 turns, Opus `$0.80` default.
+- `deep`: important decisions with broader context, high effort, and 6 turns.
+- `max`: high-cost design or research turning points with maximum effort and 8 turns.
+
+The higher-priced Fable profile uses `$0.80` for quick and `$1.25` for
+standard so its default preflight also covers the calibrated reserve.
+
+Override the controls for one run with `--effort low|medium|high|xhigh|max`
+and `--max-turns N`. The selected values are preserved in `packet.json`,
+generated handoff scripts, `run.json`, `summary.json`, and `report.md`.
 
 Use `--context-profile summary-only` or `--context-profile no-file` when a deep
 or max audit should avoid file content and rely on a Codex-prepared summary.
@@ -449,8 +458,8 @@ live call path.
 
 Before live calls, the bridge estimates prompt tokens and reserves output tokens
 needed to complete structured JSON. If the maximum budget is below the
-reserved-output minimum, live execution stops. Deep and MAX calls also stop
-when their budget is below the recommended completion budget:
+reserved-output minimum or recommended completion budget, live execution
+stops at every depth:
 
 ```text
 terminal_reason=budget_reserve_insufficient
@@ -458,15 +467,30 @@ terminal_reason=budget_below_recommended
 ```
 
 `budget_reserve_insufficient` compares the ceiling with
-`estimated_min_budget_usd`. `budget_below_recommended` compares deep/MAX runs
-with `recommended_budget_usd`, so reports never claim that a larger budget is
-numerically below a smaller minimum.
+`estimated_min_budget_usd`. `budget_below_recommended` compares every live run
+with `recommended_budget_usd`. The estimator guarantees
+`recommended_budget_usd >= estimated_min_budget_usd`.
 
-Estimator v3 includes Claude Code's repeated structured-output turns, Opus/Fable
-1-hour cache writes, cache reads, and the auxiliary Haiku routing pass. The
-component estimates and pricing assumptions are saved in `stats.json`; they are
-deliberately conservative because a budget stop before schema completion yields
-no independent verdict.
+Estimator v4 is calibrated against the checked-in 0.3.3 quick-budget failure
+fixture. It reserves 8,000 cumulative output tokens for quick/compact, includes
+larger Claude Code cache-write/read floors and the auxiliary Haiku routing pass,
+and treats old v3 packets as needing current calibration when reused. The
+component estimates and pricing assumptions are saved in `stats.json`.
+
+Claude Code's public CLI exposes effort, agentic-turn, and cost limits but no
+stable hard maximum for cumulative model output. Schema `maxLength` constrains
+the final JSON but not hidden reasoning or schema retries. For that reason
+quick/compact uses low effort, a four-turn ceiling, a short replacement system
+prompt, at most three findings/list items, and a smaller JSON envelope. Budget
+remains the final fail-closed ceiling. See the official
+[Claude Code CLI reference](https://code.claude.com/docs/en/cli-usage).
+
+The 0.3.4 acceptance run used three equivalent 1,160-token quick/compact
+packets at the recommended `$0.45` ceiling. All three completed in 3 turns with
+parsed structured verdicts and no fallback. Measured output was
+`2,283 / 3,226 / 2,195` tokens and cost was
+`$0.102724 / $0.127001 / $0.091046`. The anonymized 0.3.3 failure telemetry is
+kept in `tests/fixtures/quick_budget_failure_v033.json` for regression coverage.
 
 Override only when partial output is acceptable:
 

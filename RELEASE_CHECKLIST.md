@@ -38,6 +38,12 @@ Expected matches are only documentation examples or redaction tests.
   leave consistent `summary.json`, `report.md`, and `live-run-state.json`.
 - [ ] Verify generated `send-live.ps1` runs without Python environment variables
   and does not fall back to a different `PATH` runtime.
+- [ ] Verify quick/compact uses low effort, the minimal auditor system prompt,
+  estimator v4, and an 8,000-token output reserve.
+- [ ] Verify the checked-in 0.3.3 quick-budget failure fixture rejects `$0.30`
+  and accepts the current recommended budget.
+- [ ] For output-budget releases, run the same quick/compact packet three times
+  and require `completed`, parsed structured output, and cost within each ceiling.
 - [ ] Check npm and PyPI for any previously published old distribution name.
 - [ ] If an old distribution name was ever published, release a deprecated compatibility shim instead of abandoning its upgrade path.
 

@@ -204,6 +204,16 @@ function toolDefinitions() {
         enum: ["compact", "standard"],
         description: "Output-length profile. Fable defaults to compact.",
       },
+      effort: {
+        type: "string",
+        enum: ["low", "medium", "high", "xhigh", "max"],
+        description: "Claude reasoning effort. Defaults by audit depth.",
+      },
+      maxTurns: {
+        type: "integer",
+        minimum: 1,
+        description: "Maximum Claude agentic turns. Defaults by audit depth.",
+      },
       maxBudgetUsd: { type: "string", description: "Claude Code max budget, e.g. 0.08." },
       reservedOutputTokens: {
         type: "integer",
@@ -435,6 +445,12 @@ function buildRunArgs(input) {
   }
   if (input.outputProfile) {
     args.push("--output-profile", String(input.outputProfile));
+  }
+  if (input.effort) {
+    args.push("--effort", String(input.effort));
+  }
+  if (input.maxTurns !== undefined) {
+    args.push("--max-turns", String(input.maxTurns));
   }
   if (input.maxBudgetUsd) {
     args.push("--max-budget-usd", String(input.maxBudgetUsd));
