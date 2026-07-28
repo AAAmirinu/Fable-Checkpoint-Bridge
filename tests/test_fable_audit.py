@@ -86,6 +86,8 @@ def stable_preflight_result(structured: dict) -> dict:
         "send_live_command",
         "packet_path",
         "prompt_path",
+        "index_status_path",
+        "finalization_id",
         "prompt_sha256",
         "packet_sha256",
     }
@@ -714,6 +716,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(args.max_live_prompt_tokens, 4000)
         self.assertEqual(args.max_input_chars, 12000)
         self.assertEqual(args.max_budget_usd, "0.30")
+        self.assertEqual(args.timeout_sec, 180)
         full_quick_estimate = fable_audit.budget_estimate(
             {"estimated_prompt_tokens": args.max_live_prompt_tokens},
             args,
@@ -1240,7 +1243,9 @@ class FableAuditTests(unittest.TestCase):
             local_state = json.loads(
                 (run_dir / fable_audit.ACTIVE_RUN_STATE_FILE).read_text(encoding="utf-8")
             )
-            self.assertEqual(local_state["status"], "completed")
+            self.assertEqual(local_state["status"], "succeeded")
+            self.assertEqual(local_state["process_status"], "exited")
+            self.assertEqual(local_state["structured_output_status"], "not_run")
             self.assertEqual(local_state["terminal_reason"], "completed")
 
     def test_live_marker_stays_active_while_local_owner_process_is_alive(self) -> None:
@@ -1576,9 +1581,11 @@ class FableAuditTests(unittest.TestCase):
             fable_audit.write_send_script(run_dir, project)
             send_live = (run_dir / "send-live.ps1").read_text(encoding="utf-8")
         self.assertIn("$ProjectRoot", send_live)
-        self.assertIn("$BridgePs1", send_live)
+        self.assertIn("$BridgePython", send_live)
         self.assertIn(str(run_dir.resolve()).replace("'", "''"), send_live)
-        self.assertIn("Get-Command python3", send_live)
+        self.assertIn(str(Path(sys.executable).resolve()).replace("'", "''"), send_live)
+        self.assertNotIn("Get-Command python", send_live)
+        self.assertNotIn("FRONTIER_AUDITOR_PYTHON", send_live)
         self.assertIn(str(Path(fable_audit.__file__).resolve()).replace("'", "''"), send_live)
         self.assertIn("'--live-execution', 'auto'", send_live)
         self.assertIn("[switch] $AllowPaidFable", send_live)
@@ -1884,6 +1891,351 @@ class FableAuditTests(unittest.TestCase):
             finally:
                 fable_audit.GLOBAL_AUDITOR_DIR = old_global
 
+    def test_timeout_authority_survives_global_index_write_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_dir = cwd / ".ai" / "audits" / "timeout"
+            run_dir.mkdir(parents=True)
+            old_global = fable_audit.GLOBAL_AUDITOR_DIR
+            blocked_global = cwd / "blocked-global"
+            blocked_global.write_text("not a directory", encoding="utf-8")
+            fable_audit.GLOBAL_AUDITOR_DIR = blocked_global
+            try:
+                args = fable_audit.parse_args(
+                    [
+                        "--goal",
+                        "timeout authority",
+                        "--goal-id",
+                        "timeout-authority",
+                        "--call",
+                        "--allow-external-send",
+                    ]
+                )
+                packet = {
+                    "created_at": "2026-07-28T00:00:00+00:00",
+                    "goal": "timeout authority",
+                    "goal_id": "timeout-authority",
+                    "preset": "minimal",
+                    "audit_kind": "review",
+                    "git": {"omitted": True},
+                    "included_files": [],
+                }
+                prompt = fable_audit.build_prompt(packet)
+                stats = fable_audit.packet_stats(packet, prompt)
+                preflight = {"ok": True, "issues": [], "warnings": [], "stats": stats}
+                run_result = {
+                    "returncode": 1,
+                    "timed_out": True,
+                    "cleanup_status": "forced_terminated",
+                    "cleanup_failed": False,
+                    "parse_error": "empty stdout",
+                    "finalization_id": "timeout-finalization",
+                    "model_telemetry": fable_audit.summarize_model_usage({}, args.model),
+                }
+                fable_audit.write_json(run_dir / "run.json", run_result)
+                lease = fable_audit.acquire_active_run_marker(cwd, run_dir, packet, stats, args)
+                self.assertTrue(lease["ok"])
+                terminal_reason = fable_audit.release_active_run_marker(
+                    lease,
+                    run_dir,
+                    "timeout",
+                    run_result,
+                )
+                summary = fable_audit.finalize_run_artifacts(
+                    cwd,
+                    run_dir,
+                    packet,
+                    prompt,
+                    stats,
+                    preflight,
+                    run_result,
+                    args,
+                    terminal_reason,
+                )
+                report = (run_dir / "report.md").read_text(encoding="utf-8")
+                state = json.loads(
+                    (run_dir / fable_audit.ACTIVE_RUN_STATE_FILE).read_text(encoding="utf-8")
+                )
+                index_status = json.loads(
+                    (run_dir / "index-status.json").read_text(encoding="utf-8")
+                )
+                local_index_exists = (cwd / ".ai" / "audits" / "index.jsonl").is_file()
+            finally:
+                fable_audit.GLOBAL_AUDITOR_DIR = old_global
+
+        self.assertEqual(summary["terminal_reason"], "timeout")
+        self.assertEqual(summary["execution_status"], "timed_out")
+        self.assertEqual(summary["structured_output_status"], "missing")
+        self.assertEqual(summary["cost_status"], "unknown")
+        self.assertFalse(summary["structured_verdict_available"])
+        self.assertEqual(summary["finalization_id"], "timeout-finalization")
+        self.assertEqual(state["status"], "timed_out")
+        self.assertEqual(state["terminal_reason"], "timeout")
+        self.assertEqual(state["finalization_id"], summary["finalization_id"])
+        self.assertEqual(index_status["global_index"], "failed")
+        self.assertEqual(index_status["local_index"], "written")
+        self.assertEqual(index_status["finalization_id"], summary["finalization_id"])
+        self.assertTrue(any(item["component"] == "global_index" for item in summary["artifact_warnings"]))
+        self.assertIn("| Terminal reason | timeout |", report)
+        self.assertIn("| Execution status | timed_out |", report)
+        self.assertIn("| Structured output | missing |", report)
+        self.assertIn("| Cost status | unknown |", report)
+        self.assertIn("`global_index`", report)
+        self.assertTrue(local_index_exists)
+
+    def test_success_authority_artifacts_share_terminal_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_dir = cwd / ".ai" / "audits" / "success"
+            run_dir.mkdir(parents=True)
+            old_global = fable_audit.GLOBAL_AUDITOR_DIR
+            fable_audit.GLOBAL_AUDITOR_DIR = cwd / "global"
+            try:
+                args = fable_audit.parse_args(["--goal", "success authority"])
+                packet = {
+                    "created_at": "2026-07-28T00:00:00+00:00",
+                    "goal": "success authority",
+                    "goal_id": "success-authority",
+                    "preset": "minimal",
+                    "audit_kind": "review",
+                }
+                prompt = fable_audit.build_prompt(packet)
+                stats = fable_audit.packet_stats(packet, prompt)
+                preflight = {"ok": True, "issues": [], "warnings": [], "stats": stats}
+                run_result = {
+                    "returncode": 0,
+                    "timed_out": False,
+                    "cleanup_status": "not_needed",
+                    "cleanup_failed": False,
+                    "finalization_id": "success-finalization",
+                    "auditor_json": {
+                        "verdict": "approve",
+                        "confidence": "high",
+                        "summary": "Approved.",
+                        "findings": [],
+                        "missing_evidence": [],
+                        "next_actions": [],
+                        "cost_control_notes": [],
+                    },
+                    "model_telemetry": {
+                        "requested_model": "claude-opus-5",
+                        "expected_primary_model": "claude-opus-5",
+                        "fallback_status": "none",
+                        "actual_primary_models": ["claude-opus-5"],
+                        "actual_models": ["claude-opus-5"],
+                        "total_cost_usd": 0.1,
+                        "output_tokens": 100,
+                        "model_usage_summary": [],
+                    },
+                }
+                lease = fable_audit.acquire_active_run_marker(cwd, run_dir, packet, stats, args)
+                terminal_reason = fable_audit.release_active_run_marker(
+                    lease,
+                    run_dir,
+                    "completed",
+                    run_result,
+                )
+                summary = fable_audit.finalize_run_artifacts(
+                    cwd,
+                    run_dir,
+                    packet,
+                    prompt,
+                    stats,
+                    preflight,
+                    run_result,
+                    args,
+                    terminal_reason,
+                )
+                report = (run_dir / "report.md").read_text(encoding="utf-8")
+                state = json.loads(
+                    (run_dir / fable_audit.ACTIVE_RUN_STATE_FILE).read_text(encoding="utf-8")
+                )
+            finally:
+                fable_audit.GLOBAL_AUDITOR_DIR = old_global
+
+        self.assertEqual(summary["execution_status"], "succeeded")
+        self.assertEqual(summary["terminal_reason"], "completed")
+        self.assertEqual(summary["structured_output_status"], "parsed")
+        self.assertEqual(summary["cost_status"], "reported")
+        self.assertTrue(summary["structured_verdict_available"])
+        self.assertEqual(state["status"], "succeeded")
+        self.assertEqual(state["finalization_id"], summary["finalization_id"])
+        self.assertIn("| Verdict | approve |", report)
+        self.assertIn("| Execution status | succeeded |", report)
+        self.assertIn("| Structured output | parsed |", report)
+        self.assertIn("| Cost status | reported |", report)
+        self.assertIn(summary["finalization_id"], report)
+
+    def test_local_index_write_failure_is_a_nonfatal_artifact_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_dir = cwd / ".ai" / "audits" / "local-index-failure"
+            run_dir.mkdir(parents=True)
+            old_global = fable_audit.GLOBAL_AUDITOR_DIR
+            fable_audit.GLOBAL_AUDITOR_DIR = cwd / "global"
+            original_try_append = fable_audit.try_append_jsonl
+
+            def fail_local_index(path: Path, item: dict, component: str):
+                if component == "local_index":
+                    return {
+                        "component": component,
+                        "path": str(path),
+                        "error_type": "PermissionError",
+                        "message": "local index denied",
+                    }
+                return original_try_append(path, item, component)
+
+            try:
+                args = fable_audit.parse_args(["--goal", "local index failure"])
+                packet = {"goal": "local index failure", "goal_id": "local-index-failure"}
+                prompt = fable_audit.build_prompt(packet)
+                stats = fable_audit.packet_stats(packet, prompt)
+                preflight = {"ok": True, "issues": [], "warnings": [], "stats": stats}
+                with mock.patch.object(
+                    fable_audit,
+                    "try_append_jsonl",
+                    side_effect=fail_local_index,
+                ):
+                    summary = fable_audit.finalize_run_artifacts(
+                        cwd,
+                        run_dir,
+                        packet,
+                        prompt,
+                        stats,
+                        preflight,
+                        None,
+                        args,
+                        "manual_handoff_required",
+                    )
+                report = (run_dir / "report.md").read_text(encoding="utf-8")
+                index_status = json.loads(
+                    (run_dir / "index-status.json").read_text(encoding="utf-8")
+                )
+            finally:
+                fable_audit.GLOBAL_AUDITOR_DIR = old_global
+
+        self.assertEqual(summary["terminal_reason"], "manual_handoff_required")
+        self.assertEqual(summary["execution_status"], "not_run")
+        self.assertEqual(index_status["global_index"], "written")
+        self.assertEqual(index_status["local_index"], "failed")
+        self.assertTrue(any(item["component"] == "local_index" for item in summary["artifact_warnings"]))
+        self.assertIn("`local_index`", report)
+
+    def test_cleanup_failure_keeps_active_marker_and_blocks_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_dir = cwd / ".ai" / "audits" / "cleanup-failure"
+            run_dir.mkdir(parents=True)
+            args = fable_audit.parse_args(
+                [
+                    "--goal",
+                    "cleanup failure",
+                    "--goal-id",
+                    "cleanup-failure",
+                    "--call",
+                    "--allow-external-send",
+                    "--allow-repeat-packet",
+                ]
+            )
+            packet = {"goal": "cleanup failure", "goal_id": "cleanup-failure"}
+            stats = fable_audit.packet_stats(packet, fable_audit.build_prompt(packet))
+            lease = fable_audit.acquire_active_run_marker(cwd, run_dir, packet, stats, args)
+            self.assertTrue(lease["ok"])
+            fable_audit.update_active_run_child_pid(lease, run_dir, os.getpid())
+            run_result = {
+                "returncode": 1,
+                "timed_out": True,
+                "finalization_id": "cleanup-finalization",
+            }
+            terminal_reason = fable_audit.release_active_run_marker(
+                lease,
+                run_dir,
+                "timeout",
+                run_result,
+            )
+            state = json.loads(
+                (run_dir / fable_audit.ACTIVE_RUN_STATE_FILE).read_text(encoding="utf-8")
+            )
+            gate = fable_audit.live_history_gate(cwd, packet, stats, args)
+            marker_exists = fable_audit.active_run_marker_dir(
+                cwd,
+                stats["packet_sha256"],
+            ).is_dir()
+
+        self.assertEqual(terminal_reason, "cleanup_failed")
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["process_status"], "running")
+        self.assertEqual(state["terminal_reason"], "cleanup_failed")
+        self.assertTrue(run_result["cleanup_failed"])
+        self.assertTrue(marker_exists)
+        self.assertFalse(gate["ok"])
+        self.assertEqual(gate["terminal_reason"], "live_call_in_progress")
+
+    def test_run_claude_timeout_preserves_partial_output_and_cleanup_status(self) -> None:
+        class FakeProcess:
+            pid = 999_999_998
+            returncode = 1
+
+            def __init__(self):
+                self.communicate_calls = 0
+                self.killed = False
+
+            def communicate(self, input=None, timeout=None):
+                self.communicate_calls += 1
+                if self.communicate_calls == 1:
+                    raise subprocess.TimeoutExpired(
+                        cmd=["claude"],
+                        timeout=timeout,
+                        output="partial stdout",
+                        stderr="partial stderr",
+                    )
+                raise subprocess.TimeoutExpired(
+                    cmd=["claude"],
+                    timeout=timeout,
+                    output="partial stdout",
+                    stderr="partial stderr",
+                )
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.returncode = 1
+                return self.returncode
+
+            def poll(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            args = fable_audit.parse_args(
+                [
+                    "--goal",
+                    "timeout process",
+                    "--timeout-sec",
+                    "1",
+                    "--call",
+                    "--allow-external-send",
+                ]
+            )
+            fake_process = FakeProcess()
+            with (
+                mock.patch.object(fable_audit.subprocess, "Popen", return_value=fake_process),
+                mock.patch.object(fable_audit, "terminate_tree"),
+                mock.patch.object(fable_audit, "process_is_alive", return_value=False),
+            ):
+                result = fable_audit.run_claude(args, "prompt", run_dir)
+            stdout = (run_dir / "claude_stdout.txt").read_text(encoding="utf-8")
+            stderr = (run_dir / "claude_stderr.txt").read_text(encoding="utf-8")
+
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["cleanup_status"], "forced_terminated")
+        self.assertFalse(result["cleanup_failed"])
+        self.assertEqual(stdout, "partial stdout")
+        self.assertIn("partial stderr", stderr)
+        self.assertIn("forced termination", stderr)
+        self.assertTrue(fake_process.killed)
+
     def test_structured_output_failure_flags_parse_error_and_errors(self) -> None:
         self.assertTrue(fable_audit.has_structured_output_failure({"parse_error": "bad json"}))
         self.assertTrue(fable_audit.has_structured_output_failure({"claude_json": {"errors": ["refused"]}}))
@@ -2097,6 +2449,10 @@ class FableAuditTests(unittest.TestCase):
             self.assertEqual(prepared.returncode, 0, prepared.stderr + prepared.stdout)
             summary = json_summary_from_stdout(prepared.stdout)
             send_live = Path(summary["send_live_script"])
+            clean_handoff_env = dict(env)
+            clean_handoff_env.pop("FRONTIER_AUDITOR_PYTHON", None)
+            clean_handoff_env.pop("FABLE_AUDITOR_PYTHON", None)
+            clean_handoff_env["PATH"] = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32")
             executed = subprocess.run(
                 powershell_file_args(send_live),
                 cwd=cwd,
@@ -2104,7 +2460,7 @@ class FableAuditTests(unittest.TestCase):
                 encoding="utf-8",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=env,
+                env=clean_handoff_env,
                 timeout=120,
             )
             opted_in = subprocess.run(
