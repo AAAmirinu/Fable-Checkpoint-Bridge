@@ -23,7 +23,7 @@
           "max_live_prompt_tokens": 4000,
           "max_budget_usd": "0.30",
           "output_profile": "compact",
-          "timeout_sec": 120
+          "timeout_sec": 180
         },
         "standard": {
           "max_input_chars": 80000,

@@ -34,6 +34,10 @@ Expected matches are only documentation examples or redaction tests.
 - [ ] Verify `fable-audit` and `frontier-audit` are both present in wheel entry points.
 - [ ] Verify `fable-auditor-mcp` and `frontier-auditor-mcp` are both present in npm metadata.
 - [ ] Verify all four `fable_audit_*` MCP aliases behave like their `frontier_audit_*` counterparts.
+- [ ] Verify success, timeout, cleanup failure, and local/global index denial
+  leave consistent `summary.json`, `report.md`, and `live-run-state.json`.
+- [ ] Verify generated `send-live.ps1` runs without Python environment variables
+  and does not fall back to a different `PATH` runtime.
 - [ ] Check npm and PyPI for any previously published old distribution name.
 - [ ] If an old distribution name was ever published, release a deprecated compatibility shim instead of abandoning its upgrade path.
 

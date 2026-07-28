@@ -487,6 +487,25 @@ inspect the original run's `live-run-state.json`, `summary.json`, and report
 before retrying; the child audit may still be finishing under its longer
 process timeout.
 
+Terminal state is machine-readable and consistent across local authority
+artifacts:
+
+- `execution_status=succeeded`: a structured audit result completed.
+- `execution_status=timed_out`: the model process exceeded its deadline.
+- `execution_status=failed`: Claude, parsing, fallback, or cleanup failed.
+- `execution_status=not_run`: preflight, policy, budget, or manual handoff
+  stopped before model execution.
+
+`cost_status=reported` means Claude returned cost/model telemetry.
+`cost_status=unknown` means the displayed numeric cost is only the bridge's
+default because the failed process returned no telemetry; it must not be read
+as proof of zero billing.
+
+If timeout cleanup leaves the recorded Claude PID alive, the run becomes
+`cleanup_failed` and its active marker remains in place. The same packet stays
+blocked until the process exits and the stale-marker policy can reclaim it.
+Opus 5 quick audits use a 180-second process timeout.
+
 The projected call budget must fit inside the remaining goal cap. For example,
 `$4.35` already spent plus a `$3.00` requested ceiling is blocked by a `$6.00`
 goal cap even though the previous spend alone is still below the cap.
@@ -516,10 +535,18 @@ Important files:
 - `stats.json`: hashes, token estimates, model telemetry, and terminal reason.
 - `preflight.json`: issues and warnings before live send.
 - `run.json`: raw Claude/mock metadata.
-- `live-run-state.json`: running/completed lease state and child PID for live
+- `live-run-state.json`: running/succeeded/timed-out/failed lease state and child PID for live
   duplicate protection.
+- `index-status.json`: best-effort local/global index results and warnings.
 - `send-live.ps1`: manual handoff script for running the exact packet outside
-  the current agent sandbox.
+  the current agent sandbox. It binds the absolute Python runtime and bridge
+  script resolved during packet generation; it does not rediscover Python from
+  environment variables or `PATH`.
+
+`run.json`, `stats.json`, `live-run-state.json`, `report.md`, and `summary.json`
+share a `finalization_id` for a completed live finalization. Local JSON and
+report writes use atomic replacement, with `summary.json` written as the final
+run-local commit marker.
 
 The latest local summary is written to:
 
@@ -532,6 +559,11 @@ The global index defaults to:
 ```text
 ~/.ai/frontier-auditor/global-index.jsonl
 ```
+
+Both local and global index updates are best-effort and occur only after
+run-local authority artifacts are finalized. An index write failure is recorded
+in `index-status.json`, `summary.json`, `stats.json`, and `report.md`; it does
+not leave the report at an older terminal state.
 
 Override it with:
 

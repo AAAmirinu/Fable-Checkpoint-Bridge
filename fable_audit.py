@@ -129,7 +129,7 @@ AUDIT_DEPTH_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_live_prompt_tokens": 2_000,
         "max_budget_usd": "0.45",
         "output_profile": "compact",
-        "timeout_sec": 120,
+        "timeout_sec": 180,
     },
     "standard": {
         "max_input_chars": 24_000,
@@ -257,6 +257,7 @@ LIVE_ATTEMPT_TERMINAL_REASONS = {
     "malformed_output",
     "claude_error",
     "timeout",
+    "cleanup_failed",
     "policy_blocked",
     "external_review_blocked",
 }
@@ -1445,9 +1446,25 @@ def apply_preset(args: argparse.Namespace, argv: list[str]) -> None:
             args.max_budget_usd = min_decimal_string(str(args.max_budget_usd), "0.15")
 
 
-def write_json(path: Path, data: Any) -> None:
+def write_text_atomic(path: Path, text: str, encoding: str = "utf-8") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(text, encoding=encoding)
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def write_json(path: Path, data: Any) -> None:
+    write_text_atomic(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def extract_verdict(run_result: dict[str, Any] | None) -> str:
@@ -1623,6 +1640,8 @@ def detect_terminal_reason(run_result: dict[str, Any] | None, args: argparse.Nam
         stdout_text = json.dumps(claude_json, ensure_ascii=False)
     errors = claude_json.get("errors") if isinstance(claude_json, dict) else None
     joined_errors = " ".join(str(error) for error in errors) if isinstance(errors, list) else ""
+    if run_result.get("cleanup_failed"):
+        return "cleanup_failed"
     if run_result.get("timed_out"):
         return "timeout"
     if "maximum budget" in joined_errors.lower() or "max budget" in joined_errors.lower() or "maximum budget" in stdout_text.lower():
@@ -1642,6 +1661,49 @@ def detect_terminal_reason(run_result: dict[str, Any] | None, args: argparse.Nam
     if run_result.get("mock"):
         return "mock_completed"
     return "completed"
+
+
+def execution_status_for_terminal_reason(terminal_reason: str) -> str:
+    if terminal_reason in {"completed", "mock_completed"}:
+        return "succeeded"
+    if terminal_reason == "timeout":
+        return "timed_out"
+    if terminal_reason in NON_LIVE_TERMINAL_REASONS or terminal_reason in {
+        "preflight_ok",
+        "preflight_blocked",
+        "skipped",
+        "not_run",
+    }:
+        return "not_run"
+    return "failed"
+
+
+def structured_output_status(run_result: dict[str, Any] | None) -> str:
+    if isinstance((run_result or {}).get("auditor_json"), dict):
+        return "parsed"
+    if not run_result:
+        return "not_run"
+    if run_result.get("timed_out"):
+        return "missing"
+    if has_structured_output_failure(run_result):
+        return "malformed"
+    return "missing"
+
+
+def cost_status(run_result: dict[str, Any] | None) -> str:
+    if not run_result or run_result.get("mock"):
+        return "not_run"
+    claude_json = run_result.get("claude_json")
+    if isinstance(claude_json, dict) and "total_cost_usd" in claude_json:
+        return "reported"
+    telemetry = run_result.get("model_telemetry")
+    if isinstance(telemetry, dict) and (
+        telemetry.get("actual_models")
+        or telemetry.get("actual_primary_models")
+        or telemetry.get("model_usage_summary")
+    ):
+        return "reported"
+    return "unknown"
 
 
 def partial_output_excerpt(run_dir: Path, run_result: dict[str, Any] | None) -> str:
@@ -1689,8 +1751,14 @@ def build_run_summary(
     auditor = (run_result or {}).get("auditor_json")
     if not isinstance(auditor, dict):
         auditor = {}
+    finalization_id = str(
+        (run_result or {}).get("finalization_id")
+        or stats.get("finalization_id")
+        or uuid.uuid4().hex
+    )
     summary = {
         "summary_version": 1,
+        "finalization_id": finalization_id,
         "cwd": str(cwd),
         "run_dir": str(run_dir),
         "report_path": str(report_path),
@@ -1703,6 +1771,7 @@ def build_run_summary(
             if (run_dir / ACTIVE_RUN_STATE_FILE).is_file()
             else None
         ),
+        "index_status_path": str(run_dir / "index-status.json"),
         "created_at": packet.get("created_at"),
         "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "goal": packet.get("goal"),
@@ -1724,6 +1793,7 @@ def build_run_summary(
         "actual_models": telemetry.get("actual_models", telemetry.get("actual_primary_models", [])),
         "fallback_status": telemetry.get("fallback_status", "unknown"),
         "total_cost_usd": telemetry.get("total_cost_usd", 0),
+        "cost_status": cost_status(run_result),
         "prompt_tokens_estimated": stats.get("estimated_prompt_tokens"),
         "budget_estimate": stats.get("budget_estimate", {}),
         "claude_version": stats.get("claude_version", {}),
@@ -1738,8 +1808,14 @@ def build_run_summary(
         "grounding": auditor.get("grounding"),
         "next_checkpoint_trigger": auditor.get("next_checkpoint_trigger"),
         "terminal_reason": terminal_reason,
+        "execution_status": execution_status_for_terminal_reason(terminal_reason),
+        "structured_output_status": structured_output_status(run_result),
+        "structured_verdict_available": isinstance((run_result or {}).get("auditor_json"), dict),
         "returncode": (run_result or {}).get("returncode"),
         "timed_out": (run_result or {}).get("timed_out", False),
+        "cleanup_status": (run_result or {}).get("cleanup_status", "not_applicable"),
+        "cleanup_failed": bool((run_result or {}).get("cleanup_failed", False)),
+        "artifact_warnings": [],
         "preflight_ok": preflight.get("ok"),
         "preflight_issues": preflight.get("issues", []),
         "preflight_warnings": preflight.get("warnings", []),
@@ -1763,6 +1839,19 @@ def append_jsonl(path: Path, item: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def try_append_jsonl(path: Path, item: dict[str, Any], component: str) -> dict[str, str] | None:
+    try:
+        append_jsonl(path, item)
+    except OSError as exc:
+        return {
+            "component": component,
+            "path": str(path),
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        }
+    return None
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -1958,13 +2047,25 @@ def release_active_run_marker(
     lease: dict[str, Any] | None,
     run_dir: Path,
     terminal_reason: str,
-) -> None:
+    run_result: dict[str, Any] | None = None,
+) -> str:
     if not lease or not lease.get("ok"):
-        return
+        return terminal_reason
     state = dict(lease.get("state") or {})
+    claude_pid_alive = process_is_alive(state.get("claude_pid"))
+    if claude_pid_alive:
+        terminal_reason = "cleanup_failed"
+        if isinstance(run_result, dict):
+            run_result["cleanup_failed"] = True
+            run_result["cleanup_status"] = "process_alive"
+            run_result["cleanup_error"] = "Claude PID remained alive when the live-run lease was released."
+            write_json(run_dir / "run.json", run_result)
     state.update(
         {
-            "status": "completed",
+            "status": execution_status_for_terminal_reason(terminal_reason),
+            "process_status": "running" if claude_pid_alive else "exited",
+            "structured_output_status": structured_output_status(run_result),
+            "finalization_id": (run_result or {}).get("finalization_id"),
             "terminal_reason": terminal_reason,
             "completed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
@@ -1972,23 +2073,28 @@ def release_active_run_marker(
     write_json(run_dir / ACTIVE_RUN_STATE_FILE, state)
     marker_dir = Path(str(lease["marker_dir"]))
     marker_path = marker_dir / "marker.json"
+    if claude_pid_alive:
+        write_json(marker_path, state)
+        return terminal_reason
     try:
         current = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         current = {}
     if current.get("lease_id") != state.get("lease_id"):
-        return
+        return terminal_reason
     try:
         marker_path.unlink()
         marker_dir.rmdir()
     except OSError:
         pass
+    return terminal_reason
 
 
 def history_rows_for_cwd(cwd: Path) -> list[dict[str, Any]]:
-    rows = read_jsonl(GLOBAL_AUDITOR_DIR / "global-index.jsonl")
-    if not rows:
-        rows = read_jsonl(cwd / ".ai" / "audits" / "index.jsonl")
+    rows = [
+        *read_jsonl(GLOBAL_AUDITOR_DIR / "global-index.jsonl"),
+        *read_jsonl(cwd / ".ai" / "audits" / "index.jsonl"),
+    ]
     deduped: dict[str, dict[str, Any]] = {}
     for row in rows:
         row_cwd = row.get("cwd")
@@ -2090,9 +2196,19 @@ def finalize_run_artifacts(
     terminal_reason: str,
     append_indexes: bool = True,
 ) -> dict[str, Any]:
+    finalization_id = str(
+        (run_result or {}).get("finalization_id")
+        or stats.get("finalization_id")
+        or uuid.uuid4().hex
+    )
+    if isinstance(run_result, dict):
+        run_result["finalization_id"] = finalization_id
+        write_json(run_dir / "run.json", run_result)
+    stats["finalization_id"] = finalization_id
     partial_text = partial_output_excerpt(run_dir, run_result)
     if partial_text:
-        (run_dir / "partial_output.md").write_text(
+        write_text_atomic(
+            run_dir / "partial_output.md",
             "# Partial Auditor Output\n\n```text\n" + partial_text + "\n```\n",
             encoding="utf-8",
         )
@@ -2112,6 +2228,7 @@ def finalize_run_artifacts(
                 "returncode": None,
                 "timed_out": False,
                 "mock": False,
+                "finalization_id": finalization_id,
                 "terminal_reason": terminal_reason,
                 "claude_json": {},
             },
@@ -2119,19 +2236,58 @@ def finalize_run_artifacts(
     stats["terminal_reason"] = terminal_reason
     stats["summary_path"] = summary["summary_path"]
     stats["report_path"] = summary["report_path"]
-    write_json(run_dir / "stats.json", stats)
-    write_json(run_dir / "summary.json", summary)
     latest_path = cwd / ".ai" / "audits" / "latest-summary.json"
-    write_json(latest_path, summary)
+
+    def write_local_authority() -> None:
+        write_json(run_dir / "stats.json", stats)
+        write_report(run_dir, packet, prompt, stats, preflight, run_result, args, summary)
+        write_json(run_dir / "summary.json", summary)
+        write_json(latest_path, summary)
+
+    write_local_authority()
+
+    index_status: dict[str, Any] = {
+        "finalization_id": finalization_id,
+        "local_index": "skipped",
+        "global_index": "skipped",
+        "warnings": [],
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
     if append_indexes:
+        artifact_warnings: list[dict[str, str]] = []
+        global_warning = try_append_jsonl(
+            GLOBAL_AUDITOR_DIR / "global-index.jsonl",
+            summary,
+            "global_index",
+        )
+        if global_warning:
+            artifact_warnings.append(global_warning)
+            summary["artifact_warnings"] = list(artifact_warnings)
+            index_status["global_index"] = "failed"
+        else:
+            index_status["global_index"] = "written"
         local_index_item = dict(summary)
         try:
             local_index_item["run_dir"] = str(Path(summary["run_dir"]).relative_to(cwd)).replace("\\", "/")
         except ValueError:
             pass
-        append_jsonl(cwd / ".ai" / "audits" / "index.jsonl", local_index_item)
-        append_jsonl(GLOBAL_AUDITOR_DIR / "global-index.jsonl", summary)
-    write_report(run_dir, packet, prompt, stats, preflight, run_result, args)
+        local_warning = try_append_jsonl(
+            cwd / ".ai" / "audits" / "index.jsonl",
+            local_index_item,
+            "local_index",
+        )
+        if local_warning:
+            artifact_warnings.append(local_warning)
+            index_status["local_index"] = "failed"
+        else:
+            index_status["local_index"] = "written"
+        index_status["warnings"] = artifact_warnings
+        if artifact_warnings:
+            summary["artifact_warnings"] = artifact_warnings
+            stats["artifact_warnings"] = artifact_warnings
+    write_json(run_dir / "index-status.json", index_status)
+    summary["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    write_local_authority()
     return summary
 
 
@@ -2208,6 +2364,7 @@ def write_report(
     preflight: dict[str, Any],
     run_result: dict[str, Any] | None,
     args: argparse.Namespace,
+    summary: dict[str, Any] | None = None,
 ) -> None:
     telemetry = (run_result or {}).get("model_telemetry")
     if not isinstance(telemetry, dict):
@@ -2226,14 +2383,28 @@ def write_report(
     duration = (run_result or {}).get("duration_sec", "n/a")
     if isinstance(duration, (int, float)):
         duration = f"{duration:.2f}s"
-    handoff = manual_handoff_info(run_dir, Path.cwd().resolve(), args)
+    authority = summary or {}
+    report_cwd = Path(str(authority.get("cwd") or Path.cwd())).resolve()
+    handoff = manual_handoff_info(run_dir, report_cwd, args)
+    artifact_warnings = authority.get("artifact_warnings")
+    if not isinstance(artifact_warnings, list):
+        artifact_warnings = []
+    artifact_warning_lines = [
+        f"- `{item.get('component', 'artifact')}`: {item.get('error_type', 'OSError')}: {item.get('message', '')}"
+        for item in artifact_warnings
+        if isinstance(item, dict)
+    ] or ["- none"]
     lines = [
         "# Frontier Auditor Report",
         "",
         "| Field | Value |",
         "| --- | --- |",
-        f"| Verdict | {extract_verdict(run_result)} |",
-        f"| Terminal reason | {stats.get('terminal_reason', 'not_run')} |",
+        f"| Verdict | {authority.get('verdict', extract_verdict(run_result))} |",
+        f"| Terminal reason | {authority.get('terminal_reason', stats.get('terminal_reason', 'not_run'))} |",
+        f"| Execution status | {authority.get('execution_status', execution_status_for_terminal_reason(stats.get('terminal_reason', 'not_run')))} |",
+        f"| Structured output | {authority.get('structured_output_status', structured_output_status(run_result))} |",
+        f"| Cleanup status | {authority.get('cleanup_status', (run_result or {}).get('cleanup_status', 'not_applicable'))} |",
+        f"| Finalization ID | {authority.get('finalization_id', stats.get('finalization_id', ''))} |",
         f"| Goal ID | {stats.get('goal_id') or packet.get('goal_id', '')} |",
         f"| Audit kind | {getattr(args, 'audit_kind', 'review')} |",
         f"| Audit depth | {getattr(args, 'audit_depth', 'standard')} |",
@@ -2250,6 +2421,7 @@ def write_report(
         f"| Actual primary model(s) | {actual_primary} |",
         f"| Auxiliary model(s) | {', '.join(telemetry.get('auxiliary_models') or []) or 'none'} |",
         f"| Total cost | {format_usd(telemetry.get('total_cost_usd', 0))} |",
+        f"| Cost status | {authority.get('cost_status', cost_status(run_result))} |",
         f"| Budget | {format_usd(args.max_budget_usd)} |",
         f"| Estimated min budget | {format_usd((stats.get('budget_estimate') or {}).get('estimated_min_budget_usd', 0))} |",
         f"| Recommended budget | {format_usd((stats.get('budget_estimate') or {}).get('recommended_budget_usd', 0))} |",
@@ -2292,6 +2464,10 @@ def write_report(
         "",
         fallback_analysis_text(telemetry),
         "",
+        "## Artifact Warnings",
+        "",
+        *artifact_warning_lines,
+        "",
         "## Raw Artifact Links",
         "",
         "- [packet.json](packet.json)",
@@ -2301,6 +2477,7 @@ def write_report(
         "- [summary.json](summary.json)",
         "- [run.json](run.json)",
         f"- [{ACTIVE_RUN_STATE_FILE}]({ACTIVE_RUN_STATE_FILE})",
+        "- [index-status.json](index-status.json)",
         "- [claude_stdout.txt](claude_stdout.txt)",
         "- [claude_stderr.txt](claude_stderr.txt)",
         "- [partial_output.md](partial_output.md)",
@@ -2318,7 +2495,7 @@ def write_report(
         f"- Absolute script path: `{handoff['send_live_script']}`",
         "- After it completes, give Codex the updated `report.md` or `summary.json` path.",
     ]
-    (run_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_text_atomic(run_dir / "report.md", "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def append_history_index(
@@ -2486,10 +2663,10 @@ def write_send_script(
     audit_depth: str = "quick",
     context_profile: str = "full",
     approval_mode: str = "single",
-    max_live_prompt_tokens: int = 1_000,
+    max_live_prompt_tokens: int = 4_000,
     model: str = "claude-opus-5",
-    budget: str = "0.12",
-    timeout_sec: int = 120,
+    budget: str = "0.30",
+    timeout_sec: int = 180,
     reserved_output_tokens: int | None = None,
     max_live_calls_per_goal: int = 3,
     max_live_cost_per_goal_usd: str = "6.00",
@@ -2508,10 +2685,7 @@ def write_send_script(
     except ValueError:
         run_dir_arg = str(resolved_run_dir)
     project_root = str(resolved_cwd).replace("'", "''")
-    bridge_path = Path(__file__).resolve().with_name("frontier_audit.ps1")
-    if not bridge_path.is_file():
-        bridge_path = Path(__file__).resolve().with_name("fable_audit.ps1")
-    bridge_ps1 = str(bridge_path).replace("'", "''")
+    bridge_python = str(Path(sys.executable).resolve()).replace("'", "''")
     bridge_py = str(Path(__file__).resolve()).replace("'", "''")
     run_dir_arg = run_dir_arg.replace("'", "''")
     profile = output_profile.replace("'", "''")
@@ -2558,7 +2732,7 @@ def write_send_script(
             f'param([string] $Model = "{default_model}", [string] $Budget = "{default_budget}", [string] $OutputProfile = "{profile}", [string] $AuditKind = "{kind}", [string] $AuditDepth = "{depth}", [string] $ContextProfile = "{context}", [string] $ApprovalMode = "{approval}", [int] $MaxLivePromptTokens = {max_live_prompt_tokens}, [switch] $AllowPaidFable)',
             "$ErrorActionPreference = \"Stop\"",
             f"$ProjectRoot = '{project_root}'",
-            f"$BridgePs1 = '{bridge_ps1}'",
+            f"$BridgePython = '{bridge_python}'",
             f"$BridgePy = '{bridge_py}'",
             f"$RunDir = '{run_dir_arg}'",
             "$ExitCode = 0",
@@ -2570,22 +2744,10 @@ def write_send_script(
             "if ($AllowPaidFable) { $CommonArgs += '--allow-paid-fable' }",
             "Push-Location $ProjectRoot",
             "try {",
-            "  if (Test-Path -LiteralPath $BridgePs1) {",
-            "    & $BridgePs1 @CommonArgs",
-            "    $ExitCode = $LASTEXITCODE",
-            "  } else {",
-            "    $Python = $env:FRONTIER_AUDITOR_PYTHON",
-            "    if (-not $Python) { $Python = $env:FABLE_AUDITOR_PYTHON }",
-            "    if (-not $Python) {",
-            "      $PythonCommand = Get-Command python -ErrorAction SilentlyContinue",
-            "      if (-not $PythonCommand) { $PythonCommand = Get-Command python3 -ErrorAction SilentlyContinue }",
-            "      if (-not $PythonCommand) { $PythonCommand = Get-Command py -ErrorAction SilentlyContinue }",
-            "      if (-not $PythonCommand) { throw 'Python executable not found. Set FRONTIER_AUDITOR_PYTHON.' }",
-            "      $Python = $PythonCommand.Source",
-            "    }",
-            "    & $Python $BridgePy @CommonArgs",
-            "    $ExitCode = $LASTEXITCODE",
-            "  }",
+            "  if (-not (Test-Path -LiteralPath $BridgePython -PathType Leaf)) { throw \"Bound Python runtime not found: $BridgePython\" }",
+            "  if (-not (Test-Path -LiteralPath $BridgePy -PathType Leaf)) { throw \"Bound bridge script not found: $BridgePy\" }",
+            "  & $BridgePython -X utf8 $BridgePy @CommonArgs",
+            "  $ExitCode = $LASTEXITCODE",
             "} finally {",
             "  Pop-Location",
             "}",
@@ -2611,6 +2773,12 @@ def terminate_tree(proc: subprocess.Popen[str]) -> None:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
+
+
+def process_output_text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value or "")
 
 
 def run_claude(
@@ -2698,24 +2866,52 @@ def run_claude(
     )
     update_active_run_child_pid(active_lease, run_dir, proc.pid)
     timed_out = False
+    cleanup_status = "not_needed"
+    cleanup_failed = False
+    cleanup_error = ""
     try:
         stdout, stderr = proc.communicate(input=prompt, timeout=args.timeout_sec)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as timeout_exc:
         timed_out = True
+        cleanup_status = "termination_requested"
+        partial_stdout = process_output_text(timeout_exc.stdout)
+        partial_stderr = process_output_text(timeout_exc.stderr)
         terminate_tree(proc)
         try:
             stdout, stderr = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
+            cleanup_status = "terminated"
+        except subprocess.TimeoutExpired as cleanup_exc:
+            partial_stdout = process_output_text(cleanup_exc.stdout) or partial_stdout
+            partial_stderr = process_output_text(cleanup_exc.stderr) or partial_stderr
             terminate_tree(proc)
             try:
                 proc.kill()
             except Exception:
                 pass
-            proc.wait(timeout=5)
-            stdout, stderr = "", "Claude process tree did not terminate cleanly after timeout."
+            try:
+                proc.wait(timeout=5)
+                cleanup_status = "forced_terminated"
+            except subprocess.TimeoutExpired:
+                cleanup_status = "process_alive"
+                cleanup_failed = True
+                cleanup_error = "Claude process remained alive after timeout cleanup."
+            stdout = partial_stdout
+            stderr = "\n".join(
+                part
+                for part in (
+                    partial_stderr,
+                    "Claude process required forced termination after timeout.",
+                    cleanup_error,
+                )
+                if part
+            )
+        if process_is_alive(proc.pid):
+            cleanup_status = "process_alive"
+            cleanup_failed = True
+            cleanup_error = "Claude PID remained alive after timeout cleanup."
 
-    stdout = stdout or ""
-    stderr = stderr or ""
+    stdout = process_output_text(stdout)
+    stderr = process_output_text(stderr)
     completed_at = dt.datetime.now(dt.timezone.utc)
     result: dict[str, Any] = {
         "command": [
@@ -2739,6 +2935,9 @@ def run_claude(
         ],
         "returncode": proc.returncode,
         "timed_out": timed_out,
+        "cleanup_status": cleanup_status,
+        "cleanup_failed": cleanup_failed,
+        "cleanup_error": cleanup_error,
         "stdout_chars": len(stdout),
         "stderr_chars": len(stderr),
         "stderr_excerpt": cap_text(stderr, 2_000, "claude stderr"),
@@ -3308,6 +3507,8 @@ def main(argv: list[str]) -> int:
     terminal_reason = "bridge_error"
     try:
         result = run_claude(args, prompt, run_dir, active_lease)
+        result["finalization_id"] = uuid.uuid4().hex
+        write_json(run_dir / "run.json", result)
         telemetry = result.get("model_telemetry") if isinstance(result, dict) else {}
         if isinstance(telemetry, dict):
             stats.update(
@@ -3325,6 +3526,13 @@ def main(argv: list[str]) -> int:
             )
             write_json(run_dir / "stats.json", stats)
         terminal_reason = detect_terminal_reason(result, args, preflight)
+        terminal_reason = release_active_run_marker(
+            active_lease,
+            run_dir,
+            terminal_reason,
+            result,
+        )
+        active_lease = None
         summary = finalize_run_artifacts(cwd, run_dir, packet, prompt, stats, preflight, result, args, terminal_reason)
     finally:
         release_active_run_marker(active_lease, run_dir, terminal_reason)
