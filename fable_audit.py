@@ -266,7 +266,8 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
     },
 }
 
-AUTONOMY_DECISIONS = ("continue", "pivot", "stop", "ask_user", "escalate_budget")
+AUTONOMY_DECISIONS = ("complete", "continue", "pivot", "stop", "ask_user", "escalate_budget")
+DELIVERY_GOAL_STATES = ("not_met", "met", "blocked")
 NON_LIVE_TERMINAL_REASONS = {
     "preflight_ok",
     "preflight_blocked",
@@ -591,13 +592,20 @@ def build_prompt(packet: dict[str, Any]) -> str:
         lines.extend(
             [
                 "",
-                "Opus delivery-efficiency rules:",
+                "Opus minimum-completion rules:",
+                "- Your primary objective is to get the user's goal completed with the fewest necessary edits, tool calls, and verification steps.",
+                "- Define minimum_completion as the smallest observable end state that satisfies the explicit user request.",
+                "- Set goal_satisfied=met when packet evidence already proves that state. Then keep must_do_now empty, use verdict=approve unless a material defect is evidenced, and recommend stopping.",
+                "- Put only true completion blockers in must_do_now, with at most 2 items. Put every optional improvement in defer_or_drop.",
+                "- Do not invent generic next actions. If legacy next_actions is present, it must be empty when the goal is met and must not exceed must_do_now otherwise.",
+                "- Prefer finishing the current task over improving architecture, coverage, documentation, generality, or future readiness.",
+                "- Do not turn uncertainty about optional quality improvements into a blocker. Defer them unless a material correctness or safety risk is evidenced.",
                 "- Optimize for the simplest sufficient path to the user's actual goal.",
                 "- Treat Codex's plan as a proposal. Identify unnecessary abstractions, generalization, delegation, verification, or scope expansion.",
                 "- Separate must-have work from nice-to-have work and explicitly recommend what to omit or defer.",
                 "- Preserve correctness and material risk controls; do not trade them away merely to reduce effort.",
                 "- If a better approach exists, state it briefly without silently widening or transforming the task.",
-                "- Prefer a concrete next action that advances the goal over a larger framework or speculative future-proofing.",
+                "- Prefer one concrete next action that closes the goal over a larger framework or speculative future-proofing.",
             ]
         )
     elif packet.get("auditor_objective") == "direction_and_long_horizon_auditor":
@@ -615,12 +623,14 @@ def build_prompt(packet: dict[str, Any]) -> str:
                 "",
                 "Autonomy checkpoint rules:",
                 "- Keep the review verdict separate from autonomy_decision.",
-                "- Pick exactly one autonomy_decision: continue, pivot, stop, ask_user, or escalate_budget.",
+                "- Pick exactly one autonomy_decision: complete, continue, pivot, stop, ask_user, or escalate_budget.",
                 "- Answer the single decision_question from the packet; do not broaden the task.",
+                "- Use complete whenever the explicit user goal's minimum completion is already evidenced. Complete means finish and report to the user, not start another improvement cycle.",
                 "- Prefer continue when the current plan is sound and missing evidence is not blocking.",
                 "- Use pivot only when a better path is justified by packet evidence.",
                 "- Use stop or ask_user only for material risk, missing authority, or unclear user intent.",
                 "- Use escalate_budget only when the next Fable call would clearly change the outcome.",
+                "- Treat Codex's preferred option as a hypothesis to test, not an instruction to continue.",
                 "- If evidence anchors are absent, mark grounding as self_report_only or insufficient.",
             ]
         )
@@ -1409,7 +1419,11 @@ def summarize_model_usage(claude_json: Any, requested_model: str) -> dict[str, A
     }
 
 
-def audit_schema_for_profile(output_profile: str, audit_kind: str = "review") -> dict[str, Any]:
+def audit_schema_for_profile(
+    output_profile: str,
+    audit_kind: str = "review",
+    auditor_objective: str = "general_review",
+) -> dict[str, Any]:
     if output_profile == "compact":
         schema = json.loads(json.dumps(AUDIT_SCHEMA))
     else:
@@ -1445,6 +1459,28 @@ def audit_schema_for_profile(output_profile: str, audit_kind: str = "review") ->
                 "chosen_option": {"type": "string", "maxLength": 300},
                 "grounding": {"type": "string", "enum": ["anchored", "self_report_only", "insufficient"]},
                 "next_checkpoint_trigger": {"type": "string", "maxLength": 300},
+            }
+        )
+    if auditor_objective == "delivery_efficiency_auditor":
+        for generic_followup in ("missing_evidence", "next_actions", "cost_control_notes"):
+            schema["required"].remove(generic_followup)
+        schema["required"].extend(
+            ["goal_satisfied", "minimum_completion", "must_do_now", "defer_or_drop"]
+        )
+        schema["properties"].update(
+            {
+                "goal_satisfied": {"type": "string", "enum": list(DELIVERY_GOAL_STATES)},
+                "minimum_completion": {"type": "string", "maxLength": 300},
+                "must_do_now": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 180},
+                    "maxItems": 2,
+                },
+                "defer_or_drop": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 180},
+                    "maxItems": 3,
+                },
             }
         )
     return schema
@@ -1663,6 +1699,19 @@ def auditor_output_markdown(run_result: dict[str, Any] | None) -> list[str]:
         f"- Confidence: {auditor.get('confidence', 'unknown')}",
         f"- Summary: {auditor.get('summary', '')}",
     ]
+    if auditor.get("goal_satisfied"):
+        lines.extend(
+            [
+                f"- Goal satisfied: {auditor.get('goal_satisfied', 'unknown')}",
+                f"- Minimum completion: {auditor.get('minimum_completion', '')}",
+                "",
+                "### Must Do Now",
+                *bullet_lines(auditor.get("must_do_now")),
+                "",
+                "### Defer Or Drop",
+                *bullet_lines(auditor.get("defer_or_drop")),
+            ]
+        )
     if auditor.get("autonomy_decision"):
         lines.extend(
             [
@@ -1869,6 +1918,10 @@ def build_run_summary(
         "reserved_output_tokens": (stats.get("budget_estimate") or {}).get("reserved_output_tokens"),
         "output_tokens": telemetry.get("output_tokens", 0),
         "verdict": extract_verdict(run_result),
+        "goal_satisfied": auditor.get("goal_satisfied"),
+        "minimum_completion": auditor.get("minimum_completion"),
+        "must_do_now": auditor.get("must_do_now", []),
+        "defer_or_drop": auditor.get("defer_or_drop", []),
         "autonomy_decision": auditor.get("autonomy_decision"),
         "decision_confidence": auditor.get("decision_confidence"),
         "decision_rationale": auditor.get("decision_rationale"),
@@ -2873,9 +2926,17 @@ def auditor_system_prompt(args: argparse.Namespace) -> str:
         if args.output_profile == "compact"
         else "Return exactly one evidence-grounded JSON object through the provided schema."
     )
+    profile = getattr(args, "auditor_profile_settings", {})
+    objective = str(profile.get("role") or "general_review") if isinstance(profile, dict) else "general_review"
+    delivery_contract = (
+        " Your primary duty is minimum sufficient completion: identify only work required to finish the explicit "
+        "user goal, defer optional improvements, and say stop when the goal is already met."
+        if objective == "delivery_efficiency_auditor"
+        else ""
+    )
     return (
         "You are a read-only structured audit engine. Do not modify files, use tools, or take over implementation. "
-        f"{contract}"
+        f"{contract}{delivery_contract}"
     )
 
 
@@ -2907,6 +2968,16 @@ def run_claude(
                     "next_checkpoint_trigger": "Run a real checkpoint only after new evidence or a stuck/pivot condition appears.",
                 }
             )
+        profile = getattr(args, "auditor_profile_settings", {})
+        if isinstance(profile, dict) and profile.get("role") == "delivery_efficiency_auditor":
+            auditor.update(
+                {
+                    "goal_satisfied": "not_met",
+                    "minimum_completion": "Complete the explicit user request with the smallest verified change.",
+                    "must_do_now": ["Perform only the next action required to satisfy the user-visible goal."],
+                    "defer_or_drop": ["Defer unrelated refactors, extra abstractions, and speculative future work."],
+                }
+            )
         stdout = json.dumps({"result": json.dumps(auditor, ensure_ascii=False)}, ensure_ascii=False)
         (run_dir / "claude_stdout.txt").write_text(stdout, encoding="utf-8", errors="replace")
         (run_dir / "claude_stderr.txt").write_text("", encoding="utf-8", errors="replace")
@@ -2926,7 +2997,13 @@ def run_claude(
         return result
 
     claude_bin = shutil.which(args.claude_bin) or args.claude_bin
-    schema = json.dumps(audit_schema_for_profile(args.output_profile, args.audit_kind), ensure_ascii=False, separators=(",", ":"))
+    profile = getattr(args, "auditor_profile_settings", {})
+    objective = str(profile.get("role") or "general_review") if isinstance(profile, dict) else "general_review"
+    schema = json.dumps(
+        audit_schema_for_profile(args.output_profile, args.audit_kind, objective),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
     system_prompt = auditor_system_prompt(args)
     cmd = [
         claude_bin,

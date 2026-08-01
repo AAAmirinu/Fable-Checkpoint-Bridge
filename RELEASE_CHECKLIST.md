@@ -44,6 +44,8 @@ Expected matches are only documentation examples or redaction tests.
   and accepts the current recommended budget.
 - [ ] For output-budget releases, run the same quick/compact packet three times
   and require `completed`, parsed structured output, and cost within each ceiling.
+- [ ] Confirm Opus output includes the minimum-completion contract, permits
+  `autonomy_decision=complete`, and preserves those fields in report/summary.
 - [ ] Check npm and PyPI for any previously published old distribution name.
 - [ ] If an old distribution name was ever published, release a deprecated compatibility shim instead of abandoning its upgrade path.
 

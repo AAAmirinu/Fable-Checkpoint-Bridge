@@ -11,9 +11,14 @@ synthesis.
   user's goal. It should identify unnecessary abstractions, verification,
   delegation, generalization, and speculative future-proofing while preserving
   correctness and material risk controls.
+- Treat completion as Opus 5's primary delivery objective. Require it to define
+  the smallest observable `minimum_completion`, classify the goal as
+  `not_met|met|blocked`, list only true blockers in `must_do_now`, and place all
+  optional work in `defer_or_drop`. When the goal is `met`, stop expanding the
+  task and finish the user-facing delivery.
 - Use Fable as the direction and planning auditor. It is best suited for project
   strategy, scope, product intent, risk ordering, autonomy pivots, and deciding
-  whether the primary agent should continue, pivot, stop, ask the user, or spend
+  whether the primary agent should complete, continue, pivot, stop, ask the user, or spend
   more budget.
 - Prepare for future implementation/math specialists such as `gpt-5.6-sol`.
   Treat them as peers for algorithms, proofs, numerical reasoning, debugging,
@@ -38,6 +43,11 @@ Use the smallest useful council:
    correctness, algorithms, numerical behavior, performance, or test strategy.
 5. Ask multiple frontier models only at expensive gates such as release decisions, research pivots,
    repeated failures, or high-cost wrong-turn risks.
+
+For Opus delivery audits, accept at most two `must_do_now` items. Do not turn
+`defer_or_drop` items into follow-up implementation during the current task.
+After the minimum completion state is verified, report the result instead of
+starting another improvement cycle.
 
 When one frontier model requests another frontier model's opinion, do not pass a
 large transcript. Build a fresh packet with one decision question, the requesting

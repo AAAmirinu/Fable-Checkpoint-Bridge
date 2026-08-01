@@ -676,9 +676,21 @@ class FableAuditTests(unittest.TestCase):
         self.assertIn("autonomy_decision", schema["required"])
         self.assertEqual(
             schema["properties"]["autonomy_decision"]["enum"],
-            ["continue", "pivot", "stop", "ask_user", "escalate_budget"],
+            ["complete", "continue", "pivot", "stop", "ask_user", "escalate_budget"],
         )
         self.assertIn("grounding", schema["properties"])
+
+    def test_delivery_efficiency_schema_requires_minimum_completion_contract(self) -> None:
+        schema = fable_audit.audit_schema_for_profile(
+            "compact", "review", "delivery_efficiency_auditor"
+        )
+        for key in ("goal_satisfied", "minimum_completion", "must_do_now", "defer_or_drop"):
+            self.assertIn(key, schema["required"])
+        for key in ("missing_evidence", "next_actions", "cost_control_notes"):
+            self.assertNotIn(key, schema["required"])
+        self.assertEqual(schema["properties"]["goal_satisfied"]["enum"], ["not_met", "met", "blocked"])
+        self.assertEqual(schema["properties"]["must_do_now"]["maxItems"], 2)
+        self.assertEqual(schema["properties"]["defer_or_drop"]["maxItems"], 3)
 
     def test_no_git_hide_cwd_minimal_packet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -810,7 +822,10 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(turns[0]["representation"], "full_prompt")
         self.assertEqual(turns[1]["content"], "リポジトリを調査し、最小変更を提案した。")
         self.assertEqual(turns[1]["representation"], "summary")
-        self.assertIn("simplest sufficient path", fable_audit.build_prompt(packet))
+        prompt = fable_audit.build_prompt(packet)
+        self.assertIn("simplest sufficient path", prompt)
+        self.assertIn("Opus minimum-completion rules", prompt)
+        self.assertIn("fewest necessary edits, tool calls, and verification steps", prompt)
 
     def test_conversation_file_refuses_path_outside_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as project_tmp, tempfile.TemporaryDirectory() as outside_tmp:
@@ -1466,6 +1481,8 @@ class FableAuditTests(unittest.TestCase):
             self.assertEqual(len(run_files), 1)
             run = json.loads(run_files[0].read_text(encoding="utf-8"))
             self.assertEqual(run["auditor_json"]["verdict"], "needs_more_evidence")
+            self.assertEqual(run["auditor_json"]["goal_satisfied"], "not_met")
+            self.assertIn("minimum_completion", run["auditor_json"])
             self.assertTrue((run_files[0].parent / "send-live.ps1").is_file())
             report = (run_files[0].parent / "report.md").read_text(encoding="utf-8")
             summary = json.loads((run_files[0].parent / "summary.json").read_text(encoding="utf-8"))
@@ -1473,7 +1490,12 @@ class FableAuditTests(unittest.TestCase):
             self.assertIn("Prompt SHA-256", report)
             self.assertIn("Auditor Output", report)
             self.assertIn("Manual Live Handoff", report)
+            self.assertIn("Must Do Now", report)
+            self.assertIn("Defer Or Drop", report)
             self.assertTrue(summary["manual_handoff_supported"])
+            self.assertEqual(summary["goal_satisfied"], "not_met")
+            self.assertTrue(summary["must_do_now"])
+            self.assertTrue(summary["defer_or_drop"])
             self.assertTrue(summary["send_live_script"].endswith("send-live.ps1"))
             self.assertIn("send-live.ps1", summary["send_live_command"])
 
@@ -2410,6 +2432,7 @@ class FableAuditTests(unittest.TestCase):
         self.assertEqual(command[command.index("--max-turns") + 1], "4")
         system_prompt = command[command.index("--system-prompt") + 1]
         self.assertIn("read-only structured audit engine", system_prompt)
+        self.assertIn("minimum sufficient completion", system_prompt)
         self.assertLess(len(system_prompt), 500)
 
     def test_structured_output_failure_flags_parse_error_and_errors(self) -> None:
