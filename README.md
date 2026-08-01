@@ -31,11 +31,14 @@ not a replacement for local tests or human review.
 - Project-local history plus a global index.
 - Configured auditor profiles: Opus 5 for delivery efficiency and scope control,
   Fable 5 for project direction and long-horizon decisions.
+- Opus minimum-completion contract: `goal_satisfied`, `minimum_completion`,
+  `must_do_now`, and `defer_or_drop` keep delivery focused on finishing the
+  explicit request before optional improvement work.
 - Optional conversation context: full user prompts plus bounded summaries of
   the primary agent's responses.
 - Manual live execution by default, avoiding repeated sandbox approval failures.
 - Autonomous checkpoint schema with `autonomy_decision`:
-  `continue`, `pivot`, `stop`, `ask_user`, or `escalate_budget`.
+  `complete`, `continue`, `pivot`, `stop`, `ask_user`, or `escalate_budget`.
 - Per-goal live-call caps, packet-hash dedupe, and output-token budget reserve.
 
 ## Requirements
@@ -376,7 +379,7 @@ python .\frontier_audit.py `
 Checkpoint output keeps normal review status separate from the autonomy decision:
 
 - `verdict`: `approve`, `request_changes`, `blocked`, or `needs_more_evidence`.
-- `autonomy_decision`: `continue`, `pivot`, `stop`, `ask_user`, or
+- `autonomy_decision`: `complete`, `continue`, `pivot`, `stop`, `ask_user`, or
   `escalate_budget`.
 - `grounding`: `anchored`, `self_report_only`, or `insufficient`.
 
@@ -411,6 +414,19 @@ Use the cheapest useful council:
 5. Ask multiple frontier models only at expensive gates: release decisions, research-method pivots,
    repeatedly failing implementations, or changes where the cost of a wrong
    decision is high.
+
+Opus delivery audits use a minimum-completion contract:
+
+- `goal_satisfied`: `not_met`, `met`, or `blocked`.
+- `minimum_completion`: the smallest observable result that fulfills the user's
+  explicit request.
+- `must_do_now`: no more than two remaining completion blockers.
+- `defer_or_drop`: optional refactors, abstractions, extra verification, and
+  future-facing work that must not delay the current result.
+
+When `goal_satisfied=met`, the primary agent should stop expanding scope and
+deliver. `defer_or_drop` is not an automatic backlog and should not be implemented
+unless the user separately requests it.
 
 When one frontier model asks another frontier model for advice, do not forward a
 large transcript. Build a fresh council packet:
