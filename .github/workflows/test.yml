@@ -24,7 +24,7 @@ jobs:
 
       - name: Python compile
         shell: pwsh
-        run: python -m py_compile frontier_audit.py fable_audit.py
+        run: python -m py_compile frontier_audit.py fable_audit.py mission_mode.py
 
       - name: Node syntax check
         shell: pwsh
@@ -56,6 +56,7 @@ jobs:
           python -m venv .package-venv
           .package-venv/bin/python -m pip install dist/*.whl
           .package-venv/bin/frontier-audit --help
+          .package-venv/bin/frontier-audit mission --help
           .package-venv/bin/fable-audit --help
 
       - name: Build and install npm package

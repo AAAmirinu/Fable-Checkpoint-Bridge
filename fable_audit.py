@@ -3806,7 +3806,12 @@ def main(argv: list[str]) -> int:
 
 
 def cli() -> int:
-    return main(sys.argv[1:])
+    argv = sys.argv[1:]
+    if argv and argv[0] == "mission":
+        from mission_mode import mission_main
+
+        return mission_main(argv[1:], Path.cwd().resolve())
+    return main(argv)
 
 
 if __name__ == "__main__":

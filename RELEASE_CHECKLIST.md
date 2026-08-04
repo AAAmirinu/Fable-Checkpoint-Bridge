@@ -13,7 +13,7 @@ or publish from them.
 - [ ] Run:
 
 ```powershell
-python -m py_compile .\frontier_audit.py .\fable_audit.py
+python -m py_compile .\frontier_audit.py .\fable_audit.py .\mission_mode.py
 node --check .\mcp-server.js
 python -m unittest discover -s tests
 npm pack --dry-run
@@ -46,6 +46,13 @@ Expected matches are only documentation examples or redaction tests.
   and require `completed`, parsed structured output, and cost within each ceiling.
 - [ ] Confirm Opus output includes the minimum-completion contract, permits
   `autonomy_decision=complete`, and preserves those fields in report/summary.
+- [ ] Verify `mission init -> request -> run-once --mock -> read --directive`
+  completes without a model call and preserves the original charter wording.
+- [ ] Verify mission live commands use plan mode, read-only tools, persistent
+  sessions, and do not archive requests after malformed or timed-out output.
+- [ ] Verify the four `frontier_audit_mission_*` MCP tools are model-free and
+  the existing eight tools and aliases remain unchanged.
+- [ ] Verify `mission serve` rejects Fable and enforces daily/mission cost caps.
 - [ ] Check npm and PyPI for any previously published old distribution name.
 - [ ] If an old distribution name was ever published, release a deprecated compatibility shim instead of abandoning its upgrade path.
 

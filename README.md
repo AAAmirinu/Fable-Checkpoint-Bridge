@@ -1,5 +1,28 @@
 # Frontier Audit Bridge
 
+## Mission Supervisor Mode (0.4.0)
+
+Mission mode keeps a read-only Opus planning supervisor alongside a long-running
+implementation task. Use it when the primary agent needs help preserving the
+original goal, choosing the minimum completion path, or stopping scope growth.
+It is additive: all 0.3.x packet audits, checkpoint audits, aliases, and artifact
+paths continue to work.
+
+```powershell
+frontier-audit mission init --mission my-goal --goal "The user's original request"
+frontier-audit mission request --mission my-goal --kind plan `
+  --progress "Initial repository inspection is complete" `
+  --agent-self-assessment "I am on track"
+frontier-audit mission run-once --mission my-goal --mock
+frontier-audit mission read --mission my-goal --directive
+```
+
+`init` creates a one-click `mission-serve.ps1` under the project-local mission
+directory. Run it from a trusted terminal for persistent live supervision.
+Automatic directives use Claude Code plan mode and read-only tools; the model
+never edits the repository. See [Mission Supervisor Mode](docs/supervisor-mode-plan.md)
+for the mailbox layout, live usage, limits, and direct-talk exception.
+
 Frontier Audit Bridge lets a primary coding agent stay in control while invoking
 configured frontier models as sparse checkpoint auditors. The bundled
 configuration defaults to Claude Opus 5, with metered Fable 5 available as an

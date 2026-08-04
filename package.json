@@ -1,6 +1,6 @@
 {
   "name": "frontier-audit-bridge",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "description": "MCP server and CLI bridge for sparse frontier-model audit checkpoints.",
   "license": "MIT",
   "repository": {
@@ -21,13 +21,15 @@
     "frontier_audit.py",
     "frontier_audit.ps1",
     "fable_audit.py",
+    "mission_mode.py",
     "fable_audit.ps1",
     "auditor-config.json",
     "README.md",
     "AGENTS.md",
     "LICENSE",
     "SECURITY.md",
-    "RELEASE_CHECKLIST.md"
+    "RELEASE_CHECKLIST.md",
+    "docs/supervisor-mode-plan.md"
   ],
   "scripts": {
     "check": "node --check mcp-server.js",

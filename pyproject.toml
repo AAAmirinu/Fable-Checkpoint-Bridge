@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "frontier-audit-bridge"
-version = "0.3.5"
+version = "0.4.0"
 description = "A frontier-model audit bridge for sparse high-cost review checkpoints."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,7 +35,7 @@ frontier-audit = "fable_audit:cli"
 fable-audit = "fable_audit:cli"
 
 [tool.setuptools]
-py-modules = ["frontier_audit", "fable_audit"]
+py-modules = ["frontier_audit", "fable_audit", "mission_mode"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
