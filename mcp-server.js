@@ -303,6 +303,34 @@ function toolDefinitions() {
       timeoutMs: { type: "integer", minimum: 1000, maximum: 1800000, default: 60000 },
     },
   };
+  const missionBaseProperties = {
+    cwd: { type: "string", description: "Project cwd containing the mission." },
+    mission: { type: "string", description: "Mission id. Omit to use active.txt." },
+    timeoutMs: { type: "integer", minimum: 1000, maximum: 120000, default: 60000 },
+  };
+  const missionRequestInputSchema = {
+    type: "object",
+    required: ["progress", "agentSelfAssessment"],
+    properties: {
+      ...missionBaseProperties,
+      kind: { type: "string", enum: ["plan", "checkpoint", "decision", "drift_check", "closeout"], default: "checkpoint" },
+      progress: { type: "string", maxLength: 1500 },
+      blocking: { type: "boolean", default: false },
+      waitSeconds: { type: "integer", minimum: 0, maximum: 3600, default: 0 },
+      evidenceAnchors: { type: "array", items: { type: "string" }, maxItems: 20 },
+      filesTouched: { type: "array", items: { type: "string" }, maxItems: 100 },
+      decisionQuestion: { type: "string" },
+      options: { type: "array", items: { type: "string" }, maxItems: 4 },
+      preferredOption: { type: "string" },
+      agentSelfAssessment: { type: "string", maxLength: 800 },
+      agentName: { type: "string", default: "codex" },
+      agentModel: { type: "string" },
+      budgetHint: { type: "string", enum: ["quick", "standard", "deep"], default: "standard" },
+    },
+  };
+  const missionStatusInputSchema = { type: "object", properties: { ...missionBaseProperties, all: { type: "boolean", default: false } } };
+  const missionReadInputSchema = { type: "object", properties: { ...missionBaseProperties, directive: { type: "boolean", default: false } } };
+  const missionCheckInputSchema = { type: "object", properties: missionBaseProperties };
   return [
     {
       name: "frontier_audit_run",
@@ -345,6 +373,26 @@ function toolDefinitions() {
       description: "Legacy alias for frontier_audit_latest_report.",
       inputSchema: latestInputSchema,
     },
+    {
+      name: "frontier_audit_mission_request",
+      description: "Write a model-free request to a mission supervisor inbox.",
+      inputSchema: missionRequestInputSchema,
+    },
+    {
+      name: "frontier_audit_mission_status",
+      description: "Read mission state and watcher liveness without calling a model.",
+      inputSchema: missionStatusInputSchema,
+    },
+    {
+      name: "frontier_audit_mission_read",
+      description: "Read the latest validated mission directive without calling a model.",
+      inputSchema: missionReadInputSchema,
+    },
+    {
+      name: "frontier_audit_mission_should_check",
+      description: "Evaluate local checkpoint triggers without calling a model.",
+      inputSchema: missionCheckInputSchema,
+    },
   ];
 }
 
@@ -352,6 +400,37 @@ async function callTool(params) {
   const name = params.name;
   const args = params.arguments || {};
   const cwd = resolveCwd(args.cwd);
+  if (name === "frontier_audit_mission_request") {
+    const command = ["mission", "request", "--kind", args.kind || "checkpoint", "--progress", String(args.progress || ""), "--agent-self-assessment", String(args.agentSelfAssessment || ""), "--budget-hint", args.budgetHint || "standard"];
+    if (args.mission) command.push("--mission", String(args.mission));
+    if (args.blocking) command.push("--blocking");
+    if (args.waitSeconds) command.push("--wait", String(args.waitSeconds));
+    for (const value of args.evidenceAnchors || []) command.push("--evidence-anchor", String(value));
+    for (const value of args.filesTouched || []) command.push("--file-touched", String(value));
+    if (args.decisionQuestion) command.push("--decision-question", String(args.decisionQuestion));
+    for (const value of args.options || []) command.push("--option", String(value));
+    if (args.preferredOption) command.push("--preferred-option", String(args.preferredOption));
+    if (args.agentName) command.push("--agent-name", String(args.agentName));
+    if (args.agentModel) command.push("--agent-model", String(args.agentModel));
+    return runAudit(command, args.timeoutMs || 60000, cwd);
+  }
+  if (name === "frontier_audit_mission_status") {
+    const command = ["mission", "status"];
+    if (args.mission) command.push("--mission", String(args.mission));
+    if (args.all) command.push("--all");
+    return runAudit(command, args.timeoutMs || 60000, cwd);
+  }
+  if (name === "frontier_audit_mission_read") {
+    const command = ["mission", "read"];
+    if (args.mission) command.push("--mission", String(args.mission));
+    if (args.directive) command.push("--directive");
+    return runAudit(command, args.timeoutMs || 60000, cwd);
+  }
+  if (name === "frontier_audit_mission_should_check") {
+    const command = ["mission", "should-check"];
+    if (args.mission) command.push("--mission", String(args.mission));
+    return runAudit(command, args.timeoutMs || 60000, cwd);
+  }
   if (name === "frontier_audit_approve_project" || name === "fable_audit_approve_project") {
     return runAudit(["--approve-project-live-send", "--emit-json-summary"], args.timeoutMs || 60000, cwd);
   }
@@ -603,7 +682,12 @@ function parseJsonSummary(stdout) {
       return null;
     }
   }
-  return null;
+  try {
+    const value = JSON.parse(stdout.trim());
+    return value && typeof value === "object" ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 function capOutput(text) {

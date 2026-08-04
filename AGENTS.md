@@ -1,5 +1,19 @@
 # Agent Operating Guide
 
+## Mission Mode
+
+- Use `frontier-audit mission should-check` during large autonomous goals and
+  write a compact request at milestones, decision forks, repeated failures, or
+  closeout.
+- Treat `charter.md` as authoritative. Preserve the user's original wording.
+- Follow validated `do_now` and `stop_doing` directives. Do not turn `not_now`
+  into an automatic backlog.
+- Automatic mission supervision is planning-only and read-only. The primary
+  agent remains responsible for implementation, tests, user dialogue, and the
+  final decision.
+- GPT-5.6 SOL may act as the primary implementation agent; it is not a backend
+  invoked by this bridge.
+
 This repository is a bridge for sparse high-cost auditor checkpoints. Keep the
 primary coding agent in control of local work, tests, user dialogue, and final
 synthesis.

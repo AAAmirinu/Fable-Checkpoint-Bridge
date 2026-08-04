@@ -1,5 +1,28 @@
 # Security Policy
 
+## Mission Supervisor Boundary
+
+Automatic mission supervision runs Claude Code in `plan` permission mode with
+`Read`, `Grep`, and `Glob`; `Write`, `Edit`, `Bash`, and `NotebookEdit` are
+explicitly denied. Claude returns JSON to the bridge and never writes directive
+artifacts itself. The bridge validates the complete directive before updating
+outbox, state, journal, or archived requests.
+
+The supervisor may inspect the selected project root. Keep credentials, auth
+tokens, and private keys out of repository files and mission messages. Mission
+talk is interactive and mission-directory-only by default; repository write
+access requires explicit `--allow-repo-write`.
+
+On macOS/Linux, mission runs request Claude Code's filesystem sandbox with a
+project-only read allowlist and fail closed when the sandbox is unavailable.
+Native Windows currently lacks this OS-level read confinement. The bridge still
+denies common credential paths and file patterns, but other out-of-project reads
+are prevented by the supervisor contract rather than an OS boundary. Use WSL2
+or an isolated environment when a hard read boundary is required.
+
+Paid Fable use is prohibited in persistent serve mode. It remains available
+only through a separately approved `run-once --allow-paid-fable` invocation.
+
 Frontier Audit Bridge creates audit packets that may be sent to Claude Code and
 Anthropic-hosted models when automatic live execution is explicitly enabled or
 the generated manual handoff script is run.
