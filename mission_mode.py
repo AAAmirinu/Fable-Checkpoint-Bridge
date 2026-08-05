@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -160,9 +160,9 @@ def atomic_json(path: Path, value: Any) -> None:
 
 
 @contextmanager
-def file_lock(path: Path, timeout_sec: float = 10.0):
+def file_lock(path: Path, timeout_sec: float | None = 10.0):
     path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout_sec
+    deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
     handle = path.open("a+b")
     if path.stat().st_size == 0:
         handle.write(b"0")
@@ -179,7 +179,7 @@ def file_lock(path: Path, timeout_sec: float = 10.0):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             acquired = True
         except (OSError, BlockingIOError):
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 handle.close()
                 raise MissionError(f"Timed out waiting for mission lock: {path}")
             time.sleep(0.05)
@@ -204,6 +204,18 @@ def read_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise MissionError(f"Expected a JSON object: {path}")
     return value
+
+
+def parse_money(value: Any, field: str, *, allow_zero: bool = True) -> Decimal:
+    if value is None or isinstance(value, bool):
+        raise MissionError(f"{field} must be a finite {'non-negative' if allow_zero else 'positive'} amount.")
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise MissionError(f"{field} must be a finite {'non-negative' if allow_zero else 'positive'} amount.") from exc
+    if not amount.is_finite() or amount < 0 or (not allow_zero and amount == 0):
+        raise MissionError(f"{field} must be a finite {'non-negative' if allow_zero else 'positive'} amount.")
+    return amount
 
 
 def append_journal(path: Path, event: dict[str, Any]) -> None:
@@ -447,9 +459,10 @@ def request_mission(args: argparse.Namespace, project: Path, note: bool = False)
 
 
 def _request_mission_locked(args: argparse.Namespace, project: Path, note: bool, target: Path) -> dict[str, Any]:
+    recover_request_transaction(target)
     state = read_json(target / "mission-state.json")
-    if state["status"] == "closed":
-        raise MissionError("Mission is closed.")
+    if state["status"] in {"closing", "closed"}:
+        raise MissionError(f"Mission is {state['status']}.")
     seq = int(state.get("request_seq", 0)) + 1
     kind = "user_note" if note else args.kind
     progress = args.text if note else args.progress
@@ -491,26 +504,22 @@ def _request_mission_locked(args: argparse.Namespace, project: Path, note: bool,
         if duplicate:
             raise MissionError("Duplicate request content. Add new evidence or pass --allow-duplicate.")
     filename = f"{item['request_id']}-{slug(progress or kind)}.json"
-    atomic_json(target / "inbox" / filename, item)
-    latest_state = read_json(target / "mission-state.json")
-    state.update(latest_state)
-    state["request_seq"] = max(int(state.get("request_seq", 0)), seq)
-    state["last_request_sha256"] = item["content_sha256"]
     resumed = bool(note and state.get("status") == "paused")
-    if resumed:
-        state["status"] = "active"
-        state["open_questions"] = []
-        state["resumed_at"] = item["created_at"]
-    atomic_json(target / "mission-state.json", state)
-    append_journal(target / "journal.jsonl", {
+    journal_events = [{
         "ts": item["created_at"], "type": "note" if note else "request", "seq": seq,
         "summary": (progress or kind)[:500], "sha256": item["content_sha256"],
-    })
+    }]
     if resumed:
-        append_journal(target / "journal.jsonl", {
+        journal_events.append({
             "ts": item["created_at"], "type": "mission_resumed", "seq": seq,
             "summary": "Mission resumed by a direct user note.", "sha256": sha256_text(f"resume:{item['request_id']}"),
         })
+    transaction = {
+        "schema_version": 1, "created_at": item["created_at"], "item": item,
+        "filename": filename, "resumed": resumed, "journal_events": journal_events,
+    }
+    atomic_json(target / "lock" / "request-transaction.json", transaction)
+    finish_request_transaction(target, transaction)
     result: dict[str, Any] = {
         "ok": True, "request_id": item["request_id"],
         "request_path": str(target / "inbox" / filename), "mission_resumed": resumed,
@@ -529,6 +538,38 @@ def _request_mission_locked(args: argparse.Namespace, project: Path, note: bool,
             time.sleep(1)
         result.update({"wait_status": "timeout", "directive": None})
     return result
+
+
+def finish_request_transaction(target: Path, transaction: dict[str, Any]) -> None:
+    item = transaction["item"]
+    destination = target / "inbox" / str(transaction["filename"])
+    if destination.exists():
+        existing = read_json(destination)
+        if existing.get("content_sha256") != item.get("content_sha256"):
+            raise MissionError(f"Request transaction conflicts with existing file: {destination}")
+    else:
+        atomic_json(destination, item)
+    state = read_json(target / "mission-state.json")
+    state["request_seq"] = max(int(state.get("request_seq", 0)), int(str(item["request_id"]).split("-")[-1]))
+    state["last_request_sha256"] = item["content_sha256"]
+    if transaction.get("resumed") and state.get("status") == "paused":
+        state["status"] = "active"
+        state["open_questions"] = []
+        state["resumed_at"] = item["created_at"]
+    atomic_json(target / "mission-state.json", state)
+    for event in transaction.get("journal_events", []):
+        if not journal_has_sha(target / "journal.jsonl", event["sha256"]):
+            append_journal(target / "journal.jsonl", event)
+    (target / "lock" / "request-transaction.json").unlink(missing_ok=True)
+
+
+def recover_request_transaction(target: Path) -> dict[str, Any] | None:
+    path = target / "lock" / "request-transaction.json"
+    if not path.exists():
+        return None
+    transaction = read_json(path)
+    finish_request_transaction(target, transaction)
+    return transaction
 
 
 def mission_status(args: argparse.Namespace, project: Path) -> dict[str, Any]:
@@ -717,9 +758,10 @@ def supervisor_runtime(args: argparse.Namespace, project: Path, depth: str) -> d
     model = args.model or profile.get("model") or "claude-opus-5"
     if "fable" in str(model).lower() and not args.allow_paid_fable:
         raise MissionError("Fable live use requires explicit per-run --allow-paid-fable approval.")
+    budget = parse_money(getattr(args, "max_budget_usd", None) or settings["budget"], "max_budget_usd", allow_zero=False)
     return {
         "model": str(model),
-        "budget": str(getattr(args, "max_budget_usd", None) or settings["budget"]),
+        "budget": str(budget),
         "effort": str(getattr(args, "effort", None) or settings["effort"]),
         "turns": int(getattr(args, "max_turns", None) or settings["turns"]),
         "timeout": int(getattr(args, "timeout_sec", None) or settings["timeout"]),
@@ -838,47 +880,58 @@ def load_cost_ledger(target: Path) -> dict[str, Any]:
 
 def ledger_spend(target: Path) -> Decimal:
     total = Decimal("0")
-    for item in load_cost_ledger(target).get("runs", {}).values():
+    runs = load_cost_ledger(target).get("runs", {})
+    if not isinstance(runs, dict):
+        raise MissionError("Cost ledger runs must be an object.")
+    for run_key, item in runs.items():
         if not isinstance(item, dict):
-            continue
-        value = item.get("actual_cost_usd") if item.get("finalized") else item.get("reserved_budget_usd")
-        total += Decimal(str(value or "0"))
+            raise MissionError(f"Cost ledger entry must be an object: {run_key}")
+        finalized = bool(item.get("finalized"))
+        field = "actual_cost_usd" if finalized else "reserved_budget_usd"
+        total += parse_money(item.get(field), f"cost ledger {run_key}.{field}", allow_zero=finalized)
     return total
 
 
 def reserve_run_budget(target: Path, run_key: str, budget: str, model: str) -> None:
+    normalized_budget = parse_money(budget, "reserved_budget_usd", allow_zero=False)
     with file_lock(target / "lock" / "cost-ledger.lock"):
         ledger = load_cost_ledger(target)
         runs = ledger.setdefault("runs", {})
         if run_key in runs:
             raise MissionError(f"Run budget is already reserved: {run_key}")
         runs[run_key] = {
-            "reserved_at": utc_now(), "reserved_budget_usd": str(budget), "model": model,
+            "reserved_at": utc_now(), "reserved_budget_usd": str(normalized_budget), "model": model,
             "finalized": False, "actual_cost_usd": None, "terminal_reason": "reserved",
         }
         atomic_json(target / "cost-ledger.json", ledger)
 
 
 def finalize_run_budget(target: Path, run_key: str, actual_cost: str | None, terminal_reason: str) -> None:
+    normalized_cost = parse_money(actual_cost, "actual_cost_usd") if actual_cost is not None else None
     with file_lock(target / "lock" / "cost-ledger.lock"):
         ledger = load_cost_ledger(target)
-        item = ledger.setdefault("runs", {}).setdefault(run_key, {"reserved_budget_usd": actual_cost or "0"})
+        item = ledger.setdefault("runs", {}).setdefault(run_key, {"reserved_budget_usd": str(normalized_cost or "0")})
         item.update({
-            "finalized": actual_cost is not None, "actual_cost_usd": str(actual_cost) if actual_cost is not None else None,
+            "finalized": normalized_cost is not None, "actual_cost_usd": str(normalized_cost) if normalized_cost is not None else None,
             "terminal_reason": terminal_reason, "finalized_at": utc_now(),
         })
         atomic_json(target / "cost-ledger.json", ledger)
 
 
-def envelope_telemetry(stdout: str) -> tuple[dict[str, Any], str, dict[str, Any]]:
+def envelope_telemetry(stdout: str) -> tuple[dict[str, Any], Decimal | None, dict[str, Any]]:
     try:
         envelope = json.loads(stdout)
     except json.JSONDecodeError:
-        return {}, "0.00", {}
+        return {}, None, {}
     if not isinstance(envelope, dict):
-        return {}, "0.00", {}
+        return {}, None, {}
     usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-    return envelope, str(envelope.get("total_cost_usd", "0.00")), usage
+    if "total_cost_usd" not in envelope:
+        return envelope, None, usage
+    try:
+        return envelope, parse_money(envelope["total_cost_usd"], "total_cost_usd"), usage
+    except MissionError:
+        return envelope, None, usage
 
 
 def session_loss_message(stdout: str, stderr: str) -> bool:
@@ -913,6 +966,20 @@ def finish_commit_transaction(target: Path, transaction: dict[str, Any]) -> None
         )
     directive = transaction["directive"]
     state = transaction["state"]
+    current_state = read_json(target / "mission-state.json")
+    state["request_seq"] = max(int(state.get("request_seq", 0)), int(current_state.get("request_seq", 0)))
+    if current_state.get("last_request_sha256"):
+        state["last_request_sha256"] = current_state["last_request_sha256"]
+    if current_state.get("status") in {"closing", "closed"}:
+        state["status"] = current_state["status"]
+        state["open_questions"] = list(current_state.get("open_questions", []))
+        for field in ("close_requested_at", "closed_at"):
+            if current_state.get(field):
+                state[field] = current_state[field]
+    elif current_state.get("resumed_at") and current_state.get("resumed_at") != state.get("resumed_at"):
+        state["status"] = current_state["status"]
+        state["open_questions"] = list(current_state.get("open_questions", []))
+        state["resumed_at"] = current_state["resumed_at"]
     out_name = transaction["out_name"]
     atomic_json(target / "mission-state.json", state)
     atomic_json(target / "session.json", state["session"])
@@ -946,7 +1013,9 @@ def run_once(args: argparse.Namespace, project: Path) -> dict[str, Any]:
 
 def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> dict[str, Any]:
     state_path = target / "mission-state.json"
-    recovered = recover_commit_transaction(target)
+    with file_lock(target / "lock" / "request.lock"):
+        recover_request_transaction(target)
+        recovered = recover_commit_transaction(target)
     if recovered:
         return {
             "ok": True, "terminal_reason": "recovered_pending_commit",
@@ -967,8 +1036,8 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
     if today_count >= int(config["max_directives_per_day"]):
         return {"ok": False, "terminal_reason": "daily_directive_limit", "mission_id": state["mission_id"]}
     spent = ledger_spend(target) if not args.mock else Decimal(str((state.get("cost") or {}).get("usd_spent", "0")))
-    ceiling = Decimal(str(config["max_mission_cost_usd"]))
-    requested_budget = Decimal(str(runtime["budget"])) if runtime else Decimal("0")
+    ceiling = parse_money(config["max_mission_cost_usd"], "max_mission_cost_usd")
+    requested_budget = parse_money(runtime["budget"], "max_budget_usd", allow_zero=False) if runtime else Decimal("0")
     if spent + requested_budget > ceiling:
         return {"ok": False, "terminal_reason": "mission_cost_limit", "mission_id": state["mission_id"]}
     if not any(item[1].get("blocking") for item in selected) and state.get("last_directive_at") and not args.mock:
@@ -1030,27 +1099,29 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
             stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
             timeout_envelope, timeout_cost, timeout_usage = envelope_telemetry(stdout)
-            finalize_run_budget(target, run_key, timeout_cost if "total_cost_usd" in timeout_envelope else None, "timeout")
+            finalize_run_budget(target, run_key, str(timeout_cost) if timeout_cost is not None else None, "timeout")
             metadata = {
                 "schema_version": 1, "mission_id": state["mission_id"], "directive_id": directive_id,
                 "created_at": utc_now(), "cwd": str(project), "terminal_reason": "timeout",
-                "returncode": None, "cost_usd": timeout_cost, "session_generation": session["generation"], "stats": timeout_usage,
+                "returncode": None, "cost_usd": str(timeout_cost) if timeout_cost is not None else "unknown", "session_generation": session["generation"], "stats": timeout_usage,
             }
             write_run_artifacts(run, prompt, command, stdout, stderr, metadata)
             return {"ok": False, **metadata, "run_dir": str(run)}
         stdout, stderr = completed.stdout, completed.stderr
         if completed.returncode != 0:
             error_envelope, error_cost, error_usage = envelope_telemetry(stdout)
-            finalize_run_budget(target, run_key, error_cost if "total_cost_usd" in error_envelope else None, "claude_error")
+            finalize_run_budget(target, run_key, str(error_cost) if error_cost is not None else None, "claude_error")
             if session.get("established") and session_loss_message(stdout, stderr):
-                session = reseed_session_state(state_path, state)
+                with file_lock(target / "lock" / "request.lock"):
+                    latest_state = read_json(state_path)
+                    session = reseed_session_state(state_path, latest_state)
                 terminal_reason = "session_lost_reseeded"
             else:
                 terminal_reason = "claude_error"
             metadata = {
                 "schema_version": 1, "mission_id": state["mission_id"], "directive_id": directive_id,
                 "created_at": utc_now(), "cwd": str(project), "terminal_reason": terminal_reason,
-                "returncode": completed.returncode, "cost_usd": error_cost, "session_generation": session["generation"], "stats": error_usage,
+                "returncode": completed.returncode, "cost_usd": str(error_cost) if error_cost is not None else "unknown", "session_generation": session["generation"], "stats": error_usage,
             }
             write_run_artifacts(run, prompt, command, stdout, stderr, metadata)
             return {"ok": False, **metadata, "run_dir": str(run)}
@@ -1058,11 +1129,11 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
             directive, envelope = parse_claude_result(stdout)
         except (json.JSONDecodeError, MissionError) as exc:
             parsed_envelope, parsed_cost, parsed_usage = envelope_telemetry(stdout)
-            finalize_run_budget(target, run_key, parsed_cost if "total_cost_usd" in parsed_envelope else None, "invalid_structured_output")
+            finalize_run_budget(target, run_key, str(parsed_cost) if parsed_cost is not None else None, "invalid_structured_output")
             metadata = {
                 "schema_version": 1, "mission_id": state["mission_id"], "directive_id": directive_id,
                 "created_at": utc_now(), "cwd": str(project), "terminal_reason": "invalid_structured_output",
-                "error": str(exc), "cost_usd": parsed_cost,
+                "error": str(exc), "cost_usd": str(parsed_cost) if parsed_cost is not None else "unknown",
                 "session_generation": session["generation"], "stats": parsed_usage,
             }
             write_run_artifacts(run, prompt, command, stdout, stderr, metadata)
@@ -1072,11 +1143,11 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
     except MissionError as exc:
         if not args.mock:
             parsed_envelope, parsed_cost, parsed_usage = envelope_telemetry(stdout)
-            finalize_run_budget(target, run_key, parsed_cost if "total_cost_usd" in parsed_envelope else None, "invalid_directive")
+            finalize_run_budget(target, run_key, str(parsed_cost) if parsed_cost is not None else None, "invalid_directive")
         metadata = {
             "schema_version": 1, "mission_id": state["mission_id"], "directive_id": directive_id,
             "created_at": utc_now(), "cwd": str(project), "terminal_reason": "invalid_directive",
-            "error": str(exc), "cost_usd": "0.00" if args.mock else parsed_cost,
+            "error": str(exc), "cost_usd": "0.00" if args.mock else (str(parsed_cost) if parsed_cost is not None else "unknown"),
             "session_generation": session["generation"], "stats": {} if args.mock else parsed_usage,
         }
         write_run_artifacts(run, prompt, command, stdout, stderr, metadata)
@@ -1109,7 +1180,7 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
         "off_charter_streak": int(state.get("off_charter_streak", 0)) + 1 if directive["alignment"] == "off_charter" else 0,
         "charter_sha256": current_charter_hash,
     })
-    if directive["ask_user"]["required"]:
+    if directive["ask_user"]["required"] and state.get("status") not in {"closing", "closed"}:
         state["status"] = "paused"
         state["open_questions"] = [directive["ask_user"]["question"]]
     if directive["goal_satisfied"] == "met":
@@ -1121,8 +1192,19 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
         milestones[update["id"]] = previous
     state["milestones"] = list(milestones.values())
     cost_known = "total_cost_usd" in envelope
-    cost = Decimal(str(envelope.get("total_cost_usd", "0")))
-    accounted_cost = cost if cost_known else requested_budget
+    cost: Decimal | None = Decimal("0") if args.mock else None
+    if cost_known:
+        try:
+            cost = parse_money(envelope["total_cost_usd"], "total_cost_usd")
+        except MissionError as exc:
+            metadata = {
+                "schema_version": 1, "mission_id": state["mission_id"], "directive_id": directive_id,
+                "created_at": utc_now(), "cwd": str(project), "terminal_reason": "invalid_cost_telemetry",
+                "error": str(exc), "cost_usd": "unknown", "session_generation": session["generation"], "stats": {},
+            }
+            write_run_artifacts(run, prompt, command, stdout, stderr, metadata)
+            return {"ok": False, **metadata, "run_dir": str(run)}
+    accounted_cost = cost if cost is not None else requested_budget
     state["cost"] = {
         "live_calls": int((state.get("cost") or {}).get("live_calls", 0)) + int(not args.mock),
         "usd_spent": str(spent + accounted_cost),
@@ -1148,18 +1230,19 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
         "out_name": out_name, "request_files": [path.name for path, _ in selected],
         "journal_events": journal_events,
     }
-    if not args.mock and cost_known:
+    if not args.mock and cost is not None:
         transaction["budget_finalization"] = {
             "run_key": run_key,
             "actual_cost_usd": str(cost),
             "terminal_reason": "completed",
         }
     atomic_json(target / "lock" / "commit-transaction.json", transaction)
-    finish_commit_transaction(target, transaction)
+    with file_lock(target / "lock" / "request.lock"):
+        finish_commit_transaction(target, transaction)
     metadata = {
         "schema_version": 1, "mission_id": state["mission_id"], "directive_id": directive_id,
         "created_at": now, "cwd": str(project), "terminal_reason": "completed",
-        "cost_usd": str(cost), "session_generation": session["generation"], "duration_sec": round(time.monotonic() - started, 3),
+        "cost_usd": str(cost) if cost is not None else "unknown", "session_generation": session["generation"], "duration_sec": round(time.monotonic() - started, 3),
         "stats": usage, "directive_path": str(target / "outbox" / out_name),
         "audit_depth": depth,
         "request_ids": request_ids, "directive": directive,
@@ -1240,9 +1323,11 @@ def talk(args: argparse.Namespace, project: Path) -> dict[str, Any]:
     if running:
         raise MissionError(f"Mission talk cannot run while serve is active with PID {pid}.")
     with file_lock(target / "lock" / "run-once.lock"):
-        state = read_json(target / "mission-state.json")
-        if state["status"] == "closed":
-            raise MissionError("Mission is closed.")
+        with file_lock(target / "lock" / "request.lock"):
+            recover_request_transaction(target)
+            state = read_json(target / "mission-state.json")
+        if state["status"] in {"closing", "closed"}:
+            raise MissionError(f"Mission is {state['status']}.")
         session = state.get("session") or read_json(target / "session.json")
         charter_path = target / "charter.md"
         original = charter_path.read_text(encoding="utf-8-sig")
@@ -1267,43 +1352,56 @@ def talk(args: argparse.Namespace, project: Path) -> dict[str, Any]:
         if completed.returncode != 0:
             if current != original:
                 atomic_text(charter_path, original)
-            reseed_session_state(target / "mission-state.json", state)
+            with file_lock(target / "lock" / "request.lock"):
+                latest_state = read_json(target / "mission-state.json")
+                reseed_session_state(target / "mission-state.json", latest_state)
             return {"ok": False, "returncode": completed.returncode, "allow_repo_write": args.allow_repo_write}
         try:
             validate_charter(current)
         except MissionError:
             atomic_text(charter_path, original)
-            reseed_session_state(target / "mission-state.json", state)
+            with file_lock(target / "lock" / "request.lock"):
+                latest_state = read_json(target / "mission-state.json")
+                reseed_session_state(target / "mission-state.json", latest_state)
             raise
-        if not session.get("established"):
-            session["established"] = True
-            state["session"] = session
+        with file_lock(target / "lock" / "request.lock"):
+            latest_state = read_json(target / "mission-state.json")
+            if latest_state.get("status") == "closed":
+                atomic_text(charter_path, original)
+                raise MissionError("Mission was closed while talk was running.")
+            if not session.get("established"):
+                session["established"] = True
+            latest_state["session"] = session
+            new_hash = sha256_text(current)
+            if new_hash != latest_state.get("charter_sha256"):
+                old_hash = latest_state.get("charter_sha256")
+                event = {
+                    "ts": utc_now(), "type": "charter_change", "seq": latest_state.get("seq", 0),
+                    "summary": "Charter changed during mission talk.", "sha256": new_hash,
+                    "old_sha256": old_hash, "new_sha256": new_hash, "changed_by": "user_via_mission_talk",
+                }
+                if not journal_has_sha(target / "journal.jsonl", new_hash):
+                    append_journal(target / "journal.jsonl", event)
+                latest_state["charter_sha256"] = new_hash
+            atomic_json(target / "mission-state.json", latest_state)
             atomic_json(target / "session.json", session)
-        new_hash = sha256_text(current)
-        if new_hash != state.get("charter_sha256"):
-            old_hash = state.get("charter_sha256")
-            append_journal(target / "journal.jsonl", {
-                "ts": utc_now(), "type": "charter_change", "seq": state.get("seq", 0),
-                "summary": "Charter changed during mission talk.", "sha256": new_hash,
-                "old_sha256": old_hash, "new_sha256": new_hash, "changed_by": "user_via_mission_talk",
-            })
-            state["charter_sha256"] = new_hash
-        atomic_json(target / "mission-state.json", state)
         return {"ok": True, "returncode": 0, "allow_repo_write": args.allow_repo_write}
 
 
 def close_mission(args: argparse.Namespace, project: Path) -> dict[str, Any]:
     target = mission_dir(project, args.mission)
     with file_lock(target / "lock" / "request.lock"):
+        recover_request_transaction(target)
         state = read_json(target / "mission-state.json")
-        if state["status"] != "closed":
-            state["status"] = "closing"
-            state["open_questions"] = []
-            state["close_requested_at"] = utc_now()
-            atomic_json(target / "mission-state.json", state)
-    max_live_timeout = max(int(settings["timeout"]) for settings in SUPERVISOR_DEPTHS.values())
-    with file_lock(target / "lock" / "run-once.lock", timeout_sec=max_live_timeout + 30):
+        if state["status"] == "closed":
+            return {"ok": True, "mission_id": state["mission_id"], "status": "closed"}
+        state["status"] = "closing"
+        state["open_questions"] = []
+        state.setdefault("close_requested_at", utc_now())
+        atomic_json(target / "mission-state.json", state)
+    with file_lock(target / "lock" / "run-once.lock", timeout_sec=None):
         with file_lock(target / "lock" / "request.lock"):
+            recover_request_transaction(target)
             recover_commit_transaction(target)
             state = read_json(target / "mission-state.json")
             state["status"] = "closed"

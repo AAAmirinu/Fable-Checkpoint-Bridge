@@ -1,6 +1,6 @@
 # Mission Supervisor Mode
 
-Status: implemented and reliability-hardened for Frontier Audit Bridge 0.4.1.
+Status: implemented and reliability-hardened for Frontier Audit Bridge 0.4.2.
 
 Mission mode adds a persistent, planning-only supervisor beside the existing
 packet/checkpoint audit workflow. It does not replace flat CLI commands,
@@ -82,6 +82,12 @@ terminal, or run `mission run-once` manually. Other local commands are
 `status`, `status --all`, `should-check`, `note`, `talk`, and `close`.
 `request --wait` returns immediately when no watcher is alive.
 
+Request and note writes use a recoverable transaction so a process interruption
+cannot reuse a request sequence or leave state behind the inbox. `close` first
+persists `closing`, rejects new requests and notes, then waits for the current
+OS-backed run lock without imposing a second, shorter timeout. If close is
+interrupted, rerunning it completes the durable close request.
+
 When a validated directive pauses for user input, a direct
 `mission note --text "..."` is persisted as a blocking `user_note` and resumes
 the mission. A watcher that exited when the mission paused must be started again
@@ -95,6 +101,9 @@ The first live directive uses a mission UUID; later live directives resume it.
 Mock directives never establish or advance a Claude session. After any failed
 or indeterminate paid attempt, automatic resend fails closed; a new paid call
 requires inspection of the prior artifacts and explicit `--retry-failed`.
+Runtime budgets, mission ceilings, reported costs, and persisted ledger values
+must be finite and non-negative; malformed telemetry leaves the positive budget
+reservation in place rather than weakening the mission ceiling.
 Sessions are reseeded from the charter, state, recent journal, and open
 questions after 12 directives, a token threshold, or repeated off-charter
 judgments. Defaults are ten minutes between non-blocking calls, 24 directives

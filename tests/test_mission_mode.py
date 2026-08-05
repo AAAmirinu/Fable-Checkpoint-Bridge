@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -50,6 +51,7 @@ class MissionModeTests(unittest.TestCase):
             self.assertEqual(request.returncode, 0, request.stderr)
             run = self.run_cli(cwd, "run-once", "--mission", "sample", "--mock")
             self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["cost_usd"], "0")
             read = self.run_cli(cwd, "read", "--mission", "sample", "--directive")
             self.assertEqual(read.returncode, 0, read.stderr)
             result = json.loads(read.stdout)
@@ -156,6 +158,64 @@ class MissionModeTests(unittest.TestCase):
             self.assertEqual(second["terminal_reason"], "mission_cost_limit")
             runner.assert_not_called()
 
+    def test_invalid_cost_telemetry_preserves_state_request_and_reservation(self) -> None:
+        for suffix, invalid_cost in (
+            ("null", None), ("bool", True), ("negative", -1),
+            ("nan", float("nan")), ("infinity", float("inf")), ("text", "bad"),
+        ):
+            with self.subTest(cost=suffix), tempfile.TemporaryDirectory() as tmp:
+                cwd = Path(tmp)
+                mission = f"invalid-cost-{suffix}"
+                target = self._initialized(cwd, mission)
+                self.run_cli(cwd, "request", "--mission", mission, "--progress", "x", "--agent-self-assessment", "ok")
+                before = (target / "mission-state.json").read_bytes()
+                directive = mission_mode.mock_directive([], "dir-0001", "goal")
+                completed = subprocess.CompletedProcess(
+                    ["claude"], 0,
+                    stdout=json.dumps({"result": directive, "total_cost_usd": invalid_cost}), stderr="",
+                )
+                with mock.patch.object(mission_mode.subprocess, "run", return_value=completed):
+                    result = mission_mode.run_once(self._run_args(mission), cwd)
+                self.assertEqual(result["terminal_reason"], "invalid_cost_telemetry")
+                self.assertEqual((target / "mission-state.json").read_bytes(), before)
+                self.assertEqual(len(list((target / "inbox").glob("req-*.json"))), 1)
+                self.assertFalse(list((target / "archive").glob("req-*.json")))
+                ledger = mission_mode.load_cost_ledger(target)["runs"]["dir-0001"]
+                self.assertFalse(ledger["finalized"])
+                self.assertEqual(mission_mode.ledger_spend(target), mission_mode.Decimal("0.60"))
+
+    def test_invalid_runtime_budget_and_ledger_fail_before_model_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            target = self._initialized(cwd, "invalid-budget")
+            self.run_cli(cwd, "request", "--mission", "invalid-budget", "--progress", "x", "--agent-self-assessment", "ok")
+            before = (target / "mission-state.json").read_bytes()
+            args = self._run_args("invalid-budget")
+            args.max_budget_usd = "NaN"
+            with mock.patch.object(mission_mode.subprocess, "run") as runner:
+                with self.assertRaises(mission_mode.MissionError):
+                    mission_mode.run_once(args, cwd)
+            runner.assert_not_called()
+            self.assertEqual((target / "mission-state.json").read_bytes(), before)
+            self.assertEqual(len(list((target / "inbox").glob("req-*.json"))), 1)
+            self.assertFalse((target / "cost-ledger.json").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            target = self._initialized(cwd, "invalid-ledger")
+            self.run_cli(cwd, "request", "--mission", "invalid-ledger", "--progress", "x", "--agent-self-assessment", "ok")
+            before = (target / "mission-state.json").read_bytes()
+            mission_mode.atomic_json(target / "cost-ledger.json", {
+                "schema_version": 1,
+                "runs": {"prior": {"finalized": False, "reserved_budget_usd": "-1"}},
+            })
+            with mock.patch.object(mission_mode.subprocess, "run") as runner:
+                with self.assertRaises(mission_mode.MissionError):
+                    mission_mode.run_once(self._run_args("invalid-ledger"), cwd)
+            runner.assert_not_called()
+            self.assertEqual((target / "mission-state.json").read_bytes(), before)
+            self.assertEqual(len(list((target / "inbox").glob("req-*.json"))), 1)
+
     def test_previous_paid_attempt_requires_explicit_retry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
@@ -181,6 +241,44 @@ class MissionModeTests(unittest.TestCase):
                 retried = mission_mode.run_once(retry_args, cwd)
             self.assertTrue(retried["ok"])
             runner.assert_called_once()
+
+    def test_session_loss_reseed_preserves_request_added_during_live_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            target = self._initialized(cwd, "session-loss-request")
+            self.run_cli(
+                cwd, "request", "--mission", "session-loss-request", "--blocking",
+                "--progress", "first", "--agent-self-assessment", "ok",
+            )
+            state = mission_mode.read_json(target / "mission-state.json")
+            state["session"]["established"] = True
+            mission_mode.atomic_json(target / "mission-state.json", state)
+            mission_mode.atomic_json(target / "session.json", state["session"])
+            before_session = dict(state["session"])
+            added = {}
+
+            def lose_session(command, **kwargs):
+                request_args = argparse.Namespace(
+                    mission="session-loss-request", kind="checkpoint", blocking=True, wait=0,
+                    progress="second during live call", evidence_anchor=[], file_touched=[],
+                    decision_question="", option=[], preferred_option="",
+                    agent_self_assessment="on track", agent_name="codex", agent_model="",
+                    budget_hint="quick", allow_duplicate=False,
+                )
+                added.update(mission_mode.request_mission(request_args, cwd))
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr="session not found")
+
+            with mock.patch.object(mission_mode.subprocess, "run", side_effect=lose_session):
+                result = mission_mode.run_once(self._run_args("session-loss-request"), cwd)
+            self.assertEqual(result["terminal_reason"], "session_lost_reseeded")
+            latest = mission_mode.read_json(target / "mission-state.json")
+            second = mission_mode.read_json(Path(added["request_path"]))
+            self.assertEqual(latest["request_seq"], 2)
+            self.assertEqual(latest["last_request_sha256"], second["content_sha256"])
+            self.assertNotEqual(latest["session"]["id"], before_session["id"])
+            self.assertEqual(latest["session"]["generation"], before_session["generation"] + 1)
+            self.assertFalse(latest["session"]["established"])
+            self.assertEqual(len(list((target / "inbox").glob("req-*.json"))), 2)
 
     def test_serve_parser_namespace_fails_closed_after_previous_paid_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -326,6 +424,44 @@ class MissionModeTests(unittest.TestCase):
             self.assertTrue((target / "outbox" / "dir-0001-req-0001.json").exists())
             self.assertTrue((target / "archive" / request_file.name).exists())
 
+    def test_commit_transaction_preserves_new_request_and_direct_note_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            target = self._initialized(cwd, "commit-resume")
+            snapshot = mission_mode.read_json(target / "mission-state.json")
+            snapshot.update({
+                "status": "paused", "open_questions": ["Continue?"], "seq": 1,
+                "last_directive_id": "dir-0001", "last_directive_at": mission_mode.utc_now(),
+            })
+            mission_mode.atomic_json(target / "mission-state.json", snapshot)
+            transaction_state = json.loads(json.dumps(snapshot))
+            directive = mission_mode.mock_directive([], "dir-0001", "goal")
+            directive["request_ids"] = ["req-prior"]
+            transaction = {
+                "schema_version": 1, "created_at": mission_mode.utc_now(), "state": transaction_state,
+                "directive": directive, "out_name": "dir-0001-req-prior.json",
+                "request_files": [], "journal_events": [],
+            }
+
+            note_args = argparse.Namespace(
+                mission="commit-resume", kind="user_note", blocking=False, wait=0,
+                progress="", text="Continue.", evidence_anchor=[], file_touched=[],
+                decision_question="", option=[], preferred_option="", agent_self_assessment="",
+                agent_name="user", agent_model="", budget_hint="quick", allow_duplicate=False,
+            )
+            note = mission_mode.request_mission(note_args, cwd, note=True)
+            self.assertTrue(note["mission_resumed"])
+            after_note = mission_mode.read_json(target / "mission-state.json")
+            note_item = mission_mode.read_json(Path(note["request_path"]))
+
+            mission_mode.finish_commit_transaction(target, transaction)
+            final = mission_mode.read_json(target / "mission-state.json")
+            self.assertEqual(final["request_seq"], after_note["request_seq"])
+            self.assertEqual(final["last_request_sha256"], note_item["content_sha256"])
+            self.assertEqual(final["status"], "active")
+            self.assertEqual(final["open_questions"], [])
+            self.assertEqual(final["resumed_at"], after_note["resumed_at"])
+
     def test_close_recovers_pending_commit_before_closing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
@@ -345,6 +481,55 @@ class MissionModeTests(unittest.TestCase):
             self.assertEqual(result["status"], "closed")
             self.assertEqual(mission_mode.read_json(target / "mission-state.json")["status"], "closed")
             self.assertEqual(mission_mode.run_once(self._run_args("close-recover", mock_run=True), cwd)["terminal_reason"], "mission_closed")
+
+    def test_closing_rejects_requests_and_survives_pending_commit_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            target = self._initialized(cwd, "closing")
+            state = mission_mode.read_json(target / "mission-state.json")
+            state.update({"status": "closing", "close_requested_at": mission_mode.utc_now(), "open_questions": []})
+            mission_mode.atomic_json(target / "mission-state.json", state)
+            request_args = argparse.Namespace(
+                mission="closing", kind="checkpoint", blocking=False, wait=0,
+                progress="must be rejected", evidence_anchor=[], file_touched=[],
+                decision_question="", option=[], preferred_option="",
+                agent_self_assessment="on track", agent_name="codex", agent_model="",
+                budget_hint="quick", allow_duplicate=False,
+            )
+            with self.assertRaises(mission_mode.MissionError):
+                mission_mode.request_mission(request_args, cwd)
+            self.assertFalse(list((target / "inbox").glob("req-*.json")))
+
+            transaction_state = dict(state)
+            transaction_state["status"] = "active"
+            transaction_state.update({"seq": 1, "last_directive_id": "dir-0001", "last_directive_at": mission_mode.utc_now()})
+            directive = mission_mode.mock_directive([], "dir-0001", "goal")
+            directive["request_ids"] = ["req-0001"]
+            mission_mode.atomic_json(target / "lock" / "commit-transaction.json", {
+                "schema_version": 1, "created_at": mission_mode.utc_now(), "state": transaction_state,
+                "directive": directive, "out_name": "dir-0001-req-0001.json",
+                "request_files": [], "journal_events": [],
+            })
+            mission_mode.recover_commit_transaction(target)
+            recovered = mission_mode.read_json(target / "mission-state.json")
+            self.assertEqual(recovered["status"], "closing")
+            self.assertEqual(recovered["close_requested_at"], state["close_requested_at"])
+
+    def test_close_waits_for_run_lock_without_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            self._initialized(cwd, "close-wait")
+            original = mission_mode.file_lock
+            calls = []
+
+            def tracking_lock(path, timeout_sec=10.0):
+                calls.append((Path(path).name, timeout_sec))
+                return original(path, timeout_sec=timeout_sec)
+
+            with mock.patch.object(mission_mode, "file_lock", side_effect=tracking_lock):
+                result = mission_mode.close_mission(argparse.Namespace(mission="close-wait"), cwd)
+            self.assertEqual(result["status"], "closed")
+            self.assertIn(("run-once.lock", None), calls)
 
     def test_daily_limit_scans_beyond_journal_tail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -406,6 +591,44 @@ class MissionModeTests(unittest.TestCase):
             command = mission_mode.claude_command(self._run_args("mock-session"), cwd, state, state["session"], "quick", schema)
             self.assertIn("--session-id", command)
             self.assertNotIn("--resume", command)
+
+    def test_request_transaction_recovers_mid_commit_without_reusing_sequence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            target = self._initialized(cwd, "request-recovery")
+            state_path = target / "mission-state.json"
+            original = mission_mode.atomic_json
+            failed = False
+
+            def fail_state_once(path, value):
+                nonlocal failed
+                if Path(path) == state_path and (target / "lock" / "request-transaction.json").exists() and not failed:
+                    failed = True
+                    raise OSError("injected state write failure")
+                return original(path, value)
+
+            first_args = argparse.Namespace(
+                mission="request-recovery", kind="checkpoint", blocking=False, wait=0,
+                progress="first", evidence_anchor=[], file_touched=[], decision_question="",
+                option=[], preferred_option="", agent_self_assessment="on track",
+                agent_name="codex", agent_model="", budget_hint="quick", allow_duplicate=False,
+            )
+            with mock.patch.object(mission_mode, "atomic_json", side_effect=fail_state_once):
+                with self.assertRaises(OSError):
+                    mission_mode.request_mission(first_args, cwd)
+            self.assertTrue((target / "lock" / "request-transaction.json").exists())
+            self.assertEqual(len(list((target / "inbox").glob("req-*.json"))), 1)
+            self.assertEqual(mission_mode.read_json(state_path)["request_seq"], 0)
+
+            second_args = argparse.Namespace(**{**vars(first_args), "progress": "second"})
+            second = mission_mode.request_mission(second_args, cwd)
+            self.assertEqual(second["request_id"], "req-0002")
+            requests = [mission_mode.read_json(path) for path in sorted((target / "inbox").glob("req-*.json"))]
+            self.assertEqual([item["request_id"] for item in requests], ["req-0001", "req-0002"])
+            self.assertEqual(mission_mode.read_json(state_path)["request_seq"], 2)
+            self.assertFalse((target / "lock" / "request-transaction.json").exists())
+            journal = [json.loads(line) for line in (target / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(item.get("type") == "request" for item in journal), 2)
 
     def test_mock_preserves_an_established_session_at_reseed_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -536,6 +759,42 @@ class MissionModeTests(unittest.TestCase):
             self.assertNotEqual(after["id"], before["id"])
             self.assertEqual(after["generation"], before["generation"] + 1)
             self.assertFalse(after["established"])
+
+    def test_talk_preserves_request_state_added_while_subprocess_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            target = self._initialized(cwd, "talk-race")
+            started = threading.Event()
+            release = threading.Event()
+
+            def blocked_talk(command, cwd=None):
+                started.set()
+                self.assertTrue(release.wait(timeout=5))
+                return subprocess.CompletedProcess(command, 0)
+
+            talk_args = argparse.Namespace(mission="talk-race", claude_bin="claude", brief=False, allow_repo_write=False)
+            request_args = argparse.Namespace(
+                mission="talk-race", kind="checkpoint", blocking=False, wait=0,
+                progress="arrived during talk", evidence_anchor=[], file_touched=[],
+                decision_question="", option=[], preferred_option="",
+                agent_self_assessment="on track", agent_name="codex", agent_model="",
+                budget_hint="quick", allow_duplicate=False,
+            )
+            with mock.patch.object(mission_mode, "serve_status", return_value=(False, None)):
+                with mock.patch.object(mission_mode.subprocess, "run", side_effect=blocked_talk):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(mission_mode.talk, talk_args, cwd)
+                        self.assertTrue(started.wait(timeout=3))
+                        request = mission_mode.request_mission(request_args, cwd)
+                        release.set()
+                        talk_result = future.result(timeout=5)
+            self.assertTrue(talk_result["ok"])
+            state = mission_mode.read_json(target / "mission-state.json")
+            pending = mission_mode.read_json(Path(request["request_path"]))
+            self.assertEqual(state["request_seq"], 1)
+            self.assertEqual(state["last_request_sha256"], pending["content_sha256"])
+            self.assertTrue(state["session"]["established"])
+            self.assertEqual(pending["request_id"], "req-0001")
 
     def test_talk_rejects_closed_mission(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
