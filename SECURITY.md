@@ -8,6 +8,10 @@ explicitly denied. Claude returns JSON to the bridge and never writes directive
 artifacts itself. The bridge validates the complete directive before updating
 outbox, state, journal, or archived requests.
 
+Mission cost ceilings fail closed. Runtime budgets must be finite and positive;
+reported and persisted costs must be finite and non-negative. Missing or
+malformed cost telemetry cannot reduce a reservation or mission spend.
+
 The supervisor may inspect the selected project root. Keep credentials, auth
 tokens, and private keys out of repository files and mission messages. Mission
 talk is interactive and exact-`charter.md`-only by default; mission state,
@@ -23,6 +27,8 @@ or an isolated environment when a hard read boundary is required.
 
 Paid Fable use is prohibited in persistent serve mode. It remains available
 only through a separately approved `run-once --allow-paid-fable` invocation.
+Request and note commits are recoverable, and a durable `closing` state rejects
+new mailbox work before waiting for an in-flight supervisor call.
 
 Frontier Audit Bridge creates audit packets that may be sent to Claude Code and
 Anthropic-hosted models when automatic live execution is explicitly enabled or

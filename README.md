@@ -1,6 +1,6 @@
 # Frontier Audit Bridge
 
-## Mission Supervisor Mode (0.4.1)
+## Mission Supervisor Mode (0.4.2)
 
 Mission mode keeps a read-only Opus planning supervisor alongside a long-running
 implementation task. Use it when the primary agent needs help preserving the
@@ -23,13 +23,15 @@ Automatic directives use Claude Code plan mode and read-only tools; the model
 never edits the repository. See [Mission Supervisor Mode](docs/supervisor-mode-plan.md)
 for the mailbox layout, live usage, limits, and direct-talk exception.
 
-Mission 0.4.1 uses OS-backed locks for long supervisor calls, resumes a paused
+Mission 0.4.2 uses OS-backed locks for long supervisor calls, resumes a paused
 mission only from a direct blocking `mission note`, keeps mock runs out of the
 Claude session lifecycle, and requires `--retry-failed` before repeating a paid
 attempt whose earlier result did not commit. `mission talk` can edit only the
 exact charter by default. Unsafe in-place `init --force` is rejected; create a
-new mission id instead. Restart the watcher after a note resumes a mission that
-had paused.
+new mission id instead. Cost and budget values are accepted only when finite and
+non-negative, request writes are transactionally recoverable, and `close`
+rejects new work before waiting for an active supervisor call. Restart the
+watcher after a note resumes a mission that had paused.
 
 Frontier Audit Bridge lets a primary coding agent stay in control while invoking
 configured frontier models as sparse checkpoint auditors. The bundled
