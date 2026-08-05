@@ -592,13 +592,6 @@ class MissionModeTests(unittest.TestCase):
                     "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                     "params": {"name": "frontier_audit_mission_should_check", "arguments": {"cwd": str(cwd), "mission": "mcp"}},
                 },
-                {
-                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                    "params": {"name": "frontier_audit_mission_request", "arguments": {
-                        "cwd": str(cwd), "mission": "mcp", "kind": "checkpoint",
-                        "progress": "model-free request", "agentSelfAssessment": "on track",
-                    }},
-                },
             ]
             completed = subprocess.run(
                 ["node", str(ROOT / "mcp-server.js")],
@@ -618,7 +611,21 @@ class MissionModeTests(unittest.TestCase):
             self.assertNotIn("user_note", request_tool["inputSchema"]["properties"]["kind"]["enum"])
             self.assertEqual(responses[2]["result"]["structuredContent"]["mission_id"], "mcp")
             self.assertEqual(responses[3]["result"]["structuredContent"]["reason"], "no_directive_yet")
-            self.assertEqual(responses[4]["result"]["structuredContent"]["request_id"], "req-0001")
+            request = {
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "frontier_audit_mission_request", "arguments": {
+                    "cwd": str(cwd), "mission": "mcp", "kind": "checkpoint",
+                    "progress": "model-free request", "agentSelfAssessment": "on track",
+                }},
+            }
+            request_completed = subprocess.run(
+                ["node", str(ROOT / "mcp-server.js")], input=json.dumps(request) + "\n",
+                text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, timeout=30,
+            )
+            self.assertEqual(request_completed.returncode, 0, request_completed.stderr)
+            request_response = json.loads(request_completed.stdout.strip())
+            self.assertEqual(request_response["result"]["structuredContent"]["request_id"], "req-0001")
             self.assertEqual(self.run_cli(cwd, "run-once", "--mission", "mcp", "--mock").returncode, 0)
             read_request = {
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
