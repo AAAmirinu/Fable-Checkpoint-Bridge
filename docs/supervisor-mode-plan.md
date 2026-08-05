@@ -1,6 +1,6 @@
 # Mission Supervisor Mode
 
-Status: implemented for Frontier Audit Bridge 0.4.0.
+Status: implemented and reliability-hardened for Frontier Audit Bridge 0.4.1.
 
 Mission mode adds a persistent, planning-only supervisor beside the existing
 packet/checkpoint audit workflow. It does not replace flat CLI commands,
@@ -57,10 +57,11 @@ The supervisor may read the project root but cannot directly implement. The
 authority order is charter, direct `user_note` requests, then primary-agent
 requests.
 
-`mission talk` is an explicit interactive exception. It writes only under the
-mission directory by default. `--allow-repo-write` must be supplied explicitly
-to permit repository edits during that interactive session. Automatic
-supervision returns to read-only mode afterward.
+`mission talk` is an explicit interactive exception. It may edit only the exact
+mission `charter.md` by default; state, directives, ledgers, and locks remain
+outside its tool scope. `--allow-repo-write` must be supplied explicitly to
+permit repository edits during that interactive session. Automatic supervision
+returns to read-only mode afterward.
 
 Fable is never allowed in persistent `serve` mode. A paid Fable mission review
 must be a separately approved `run-once --allow-paid-fable` call.
@@ -81,9 +82,19 @@ terminal, or run `mission run-once` manually. Other local commands are
 `status`, `status --all`, `should-check`, `note`, `talk`, and `close`.
 `request --wait` returns immediately when no watcher is alive.
 
+When a validated directive pauses for user input, a direct
+`mission note --text "..."` is persisted as a blocking `user_note` and resumes
+the mission. A watcher that exited when the mission paused must be started again
+after the note. MCP intentionally does not expose user-note authority. In-place
+`init --force` is rejected; use a new mission id so old requests, directives,
+and cost records cannot mix with a new charter.
+
 ## Sessions And Limits
 
-The first live directive uses a mission UUID; later directives resume it.
+The first live directive uses a mission UUID; later live directives resume it.
+Mock directives never establish or advance a Claude session. After any failed
+or indeterminate paid attempt, automatic resend fails closed; a new paid call
+requires inspection of the prior artifacts and explicit `--retry-failed`.
 Sessions are reseeded from the charter, state, recent journal, and open
 questions after 12 directives, a token threshold, or repeated off-charter
 judgments. Defaults are ten minutes between non-blocking calls, 24 directives

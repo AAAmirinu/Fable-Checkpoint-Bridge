@@ -163,26 +163,37 @@ def atomic_json(path: Path, value: Any) -> None:
 def file_lock(path: Path, timeout_sec: float = 10.0):
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout_sec
-    fd: int | None = None
-    while fd is None:
+    handle = path.open("a+b")
+    if path.stat().st_size == 0:
+        handle.write(b"0")
+        handle.flush()
+    acquired = False
+    while not acquired:
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{os.getpid()} {utc_now()}".encode("ascii"))
-        except FileExistsError:
-            try:
-                if time.time() - path.stat().st_mtime > 60:
-                    path.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                pass
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except (OSError, BlockingIOError):
             if time.monotonic() >= deadline:
+                handle.close()
                 raise MissionError(f"Timed out waiting for mission lock: {path}")
             time.sleep(0.05)
     try:
         yield
     finally:
-        os.close(fd)
-        path.unlink(missing_ok=True)
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -332,7 +343,12 @@ def init_mission(args: argparse.Namespace, project: Path) -> dict[str, Any]:
     target = root / mission_id
     if target.exists() and project.resolve() not in target.resolve().parents:
         raise MissionError("Mission path resolves outside the project root.")
-    if target.exists() and not args.force:
+    if target.exists():
+        if args.force:
+            raise MissionError(
+                "In-place force reinitialization is disabled because it can mix old requests, cost records, and directives. "
+                "Close the mission and initialize a new mission id instead."
+            )
         raise MissionError(f"Mission already exists: {target}")
     charter = Path(args.charter).resolve().read_text(encoding="utf-8-sig") if args.charter else default_charter(mission_id, args.goal or "")
     validate_charter(charter)
@@ -413,16 +429,15 @@ def serve_status(target: Path) -> tuple[bool, int | None]:
     if not lock.exists():
         return False, None
     try:
-        pid = int(read_json(lock).get("pid", 0))
-        if pid <= 0:
+        with file_lock(target / "lock" / "serve.lock", timeout_sec=0):
             return False, None
-        if os.name == "nt":
-            result = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, timeout=5)
-            return str(pid) in result.stdout, pid
-        os.kill(pid, 0)
-        return True, pid
-    except (OSError, ValueError, subprocess.SubprocessError, MissionError):
-        return False, None
+    except MissionError:
+        pass
+    try:
+        pid = int(read_json(lock).get("pid", 0))
+        return True, pid if pid > 0 else None
+    except (OSError, ValueError, MissionError):
+        return True, None
 
 
 def request_mission(args: argparse.Namespace, project: Path, note: bool = False) -> dict[str, Any]:
@@ -445,7 +460,7 @@ def _request_mission_locked(args: argparse.Namespace, project: Path, note: bool,
         "mission_id": state["mission_id"],
         "created_at": utc_now(),
         "kind": kind,
-        "blocking": bool(args.blocking),
+        "blocking": True if note else bool(args.blocking),
         "since_directive": state.get("last_directive_id"),
         "progress": progress or "",
         "evidence_anchors": list(args.evidence_anchor or []),
@@ -481,12 +496,25 @@ def _request_mission_locked(args: argparse.Namespace, project: Path, note: bool,
     state.update(latest_state)
     state["request_seq"] = max(int(state.get("request_seq", 0)), seq)
     state["last_request_sha256"] = item["content_sha256"]
+    resumed = bool(note and state.get("status") == "paused")
+    if resumed:
+        state["status"] = "active"
+        state["open_questions"] = []
+        state["resumed_at"] = item["created_at"]
     atomic_json(target / "mission-state.json", state)
     append_journal(target / "journal.jsonl", {
         "ts": item["created_at"], "type": "note" if note else "request", "seq": seq,
         "summary": (progress or kind)[:500], "sha256": item["content_sha256"],
     })
-    result: dict[str, Any] = {"ok": True, "request_id": item["request_id"], "request_path": str(target / "inbox" / filename)}
+    if resumed:
+        append_journal(target / "journal.jsonl", {
+            "ts": item["created_at"], "type": "mission_resumed", "seq": seq,
+            "summary": "Mission resumed by a direct user note.", "sha256": sha256_text(f"resume:{item['request_id']}"),
+        })
+    result: dict[str, Any] = {
+        "ok": True, "request_id": item["request_id"],
+        "request_path": str(target / "inbox" / filename), "mission_resumed": resumed,
+    }
     if args.wait:
         running, _ = serve_status(target)
         if not running:
@@ -578,6 +606,21 @@ def journal_tail(target: Path, count: int = 20) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             pass
     return rows
+
+
+def journal_directive_count(target: Path, utc_date: str) -> int:
+    path = target / "journal.jsonl"
+    if not path.exists():
+        return 0
+    count = 0
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise MissionError(f"Cannot enforce daily directive limit because journal line {line_number} is invalid JSON.") from exc
+        if isinstance(row, dict) and row.get("type") == "directive" and str(row.get("ts", "")).startswith(utc_date):
+            count += 1
+    return count
 
 
 def supervisor_prompt(target: Path, state: dict[str, Any], requests: list[dict[str, Any]], directive_id: str, reseed: bool) -> str:
@@ -863,6 +906,11 @@ def journal_has_sha(path: Path, digest: str) -> bool:
 
 
 def finish_commit_transaction(target: Path, transaction: dict[str, Any]) -> None:
+    budget = transaction.get("budget_finalization")
+    if isinstance(budget, dict):
+        finalize_run_budget(
+            target, str(budget["run_key"]), str(budget["actual_cost_usd"]), str(budget["terminal_reason"]),
+        )
     directive = transaction["directive"]
     state = transaction["state"]
     out_name = transaction["out_name"]
@@ -915,7 +963,7 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
     depth = args.audit_depth or max((item[1].get("budget_hint", "quick") for item in selected), key=DEPTHS.index)
     runtime = supervisor_runtime(args, project, depth) if not args.mock else None
     today = utc_now()[:10]
-    today_count = sum(1 for row in journal_tail(target, 1000) if row.get("type") == "directive" and str(row.get("ts", "")).startswith(today))
+    today_count = journal_directive_count(target, today)
     if today_count >= int(config["max_directives_per_day"]):
         return {"ok": False, "terminal_reason": "daily_directive_limit", "mission_id": state["mission_id"]}
     spent = ledger_spend(target) if not args.mock else Decimal(str((state.get("cost") or {}).get("usd_spent", "0")))
@@ -933,7 +981,10 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
     charter = (target / "charter.md").read_text(encoding="utf-8-sig")
     current_charter_hash = sha256_text(charter)
     charter_changed = current_charter_hash != state.get("charter_sha256")
-    session, reseed = choose_session(state, config)
+    if args.mock:
+        session, reseed = dict(state.get("session") or {}), False
+    else:
+        session, reseed = choose_session(state, config)
     prompt = supervisor_prompt(target, state, request_values, directive_id, reseed)
     run_base = target / "runs" / f"{directive_seq:04d}"
     run = run_base
@@ -941,6 +992,14 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
     while run.exists():
         attempt += 1
         run = target / "runs" / f"{directive_seq:04d}-attempt-{attempt:02d}"
+    if not args.mock and attempt > 1 and not getattr(args, "retry_failed", False):
+        return {
+            "ok": False,
+            "terminal_reason": "previous_live_attempt_requires_reconciliation",
+            "mission_id": state["mission_id"],
+            "directive_id": directive_id,
+            "previous_run_dir": str(run_base),
+        }
     if attempt > 1 and not session.get("established"):
         session = {
             "id": str(uuid.uuid4()), "generation": int(session.get("generation", 0)) + 1,
@@ -963,7 +1022,7 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
         settings_path = run / "supervisor-settings.json"
         atomic_json(settings_path, supervisor_settings(project))
         command = claude_command(args, project, state, session, depth, schema_path, settings_path)
-        run_key = run.name
+        run_key = directive_id if attempt == 1 else run.name
         reserve_run_budget(target, run_key, runtime["budget"], runtime["model"])
         try:
             completed = subprocess.run(command, input=prompt, cwd=project, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=runtime["timeout"])
@@ -1036,6 +1095,9 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
     state["request_seq"] = max(int(state.get("request_seq", 0)), int(latest_state.get("request_seq", 0)))
     if latest_state.get("last_request_sha256"):
         state["last_request_sha256"] = latest_state["last_request_sha256"]
+    if latest_state.get("status") != "active":
+        state["status"] = latest_state["status"]
+        state["open_questions"] = list(latest_state.get("open_questions", []))
     state.update({
         "seq": directive_seq,
         "last_directive_id": directive_id,
@@ -1058,17 +1120,18 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
         previous.update(update)
         milestones[update["id"]] = previous
     state["milestones"] = list(milestones.values())
+    cost_known = "total_cost_usd" in envelope
     cost = Decimal(str(envelope.get("total_cost_usd", "0")))
-    if not args.mock:
-        finalize_run_budget(target, run_key, str(cost), "completed")
+    accounted_cost = cost if cost_known else requested_budget
     state["cost"] = {
         "live_calls": int((state.get("cost") or {}).get("live_calls", 0)) + int(not args.mock),
-        "usd_spent": str(ledger_spend(target) if not args.mock else spent + cost),
+        "usd_spent": str(spent + accounted_cost),
     }
-    session["established"] = True
-    session["directives_since_reseed"] = int(session.get("directives_since_reseed", 0)) + 1
     usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-    session["estimated_tokens"] = int(session.get("estimated_tokens", 0)) + int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
+    if not args.mock:
+        session["established"] = True
+        session["directives_since_reseed"] = int(session.get("directives_since_reseed", 0)) + 1
+        session["estimated_tokens"] = int(session.get("estimated_tokens", 0)) + int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
     state["session"] = session
     request_ids = [item["request_id"] for item in request_values]
     directive["request_ids"] = request_ids
@@ -1085,6 +1148,12 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
         "out_name": out_name, "request_files": [path.name for path, _ in selected],
         "journal_events": journal_events,
     }
+    if not args.mock and cost_known:
+        transaction["budget_finalization"] = {
+            "run_key": run_key,
+            "actual_cost_usd": str(cost),
+            "terminal_reason": "completed",
+        }
     atomic_json(target / "lock" / "commit-transaction.json", transaction)
     finish_commit_transaction(target, transaction)
     metadata = {
@@ -1102,22 +1171,21 @@ def _run_once_locked(args: argparse.Namespace, project: Path, target: Path) -> d
     return {"ok": True, **metadata, "directive": directive}
 
 
-def acquire_lock(target: Path) -> Path:
-    lock = target / "lock" / "serve.json"
-    running, pid = serve_status(target)
-    if running:
-        raise MissionError(f"Mission serve is already running with PID {pid}.")
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    lock.unlink(missing_ok=True)
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
-        raise MissionError("Mission serve lock was acquired concurrently.") from exc
-    try:
-        os.write(fd, (json.dumps({"pid": os.getpid(), "started_at": utc_now()}) + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
-    return lock
+@contextmanager
+def acquire_lock(target: Path):
+    metadata = target / "lock" / "serve.json"
+    token = uuid.uuid4().hex
+    with file_lock(target / "lock" / "serve.lock", timeout_sec=0.2):
+        atomic_json(metadata, {"pid": os.getpid(), "started_at": utc_now(), "owner_token": token})
+        try:
+            yield metadata
+        finally:
+            try:
+                current = read_json(metadata)
+            except MissionError:
+                current = {}
+            if current.get("owner_token") == token:
+                metadata.unlink(missing_ok=True)
 
 
 def serve(args: argparse.Namespace, project: Path) -> dict[str, Any]:
@@ -1129,10 +1197,6 @@ def serve(args: argparse.Namespace, project: Path) -> dict[str, Any]:
     selected_model = args.model or profile.get("model") or "claude-opus-5"
     if "fable" in str(selected_model).lower():
         raise MissionError("Fable cannot run in persistent serve mode; use one explicitly approved run-once call.")
-    lock = acquire_lock(target)
-    print(f"Charter: {target / 'charter.md'}", flush=True)
-    print(f"Read scope: {project.resolve()}", flush=True)
-    print(f"Mission cost ceiling: ${config['max_mission_cost_usd']}", flush=True)
     stopping = False
 
     def stop_handler(_signum: int, _frame: Any) -> None:
@@ -1144,72 +1208,108 @@ def serve(args: argparse.Namespace, project: Path) -> dict[str, Any]:
         signal.signal(signal.SIGTERM, stop_handler)
     cycles = 0
     processed = 0
-    try:
+    last_result: dict[str, Any] | None = None
+    with acquire_lock(target):
+        print(f"Charter: {target / 'charter.md'}", flush=True)
+        print(f"Read scope: {project.resolve()}", flush=True)
+        print(f"Mission cost ceiling: ${config['max_mission_cost_usd']}", flush=True)
         while not stopping:
             state = read_json(target / "mission-state.json")
             if state["status"] != "active":
                 break
-            result = run_once(args, project)
-            processed += int(result.get("terminal_reason") == "completed")
-            if result.get("terminal_reason") == "completed" and result.get("directive", {}).get("ask_user", {}).get("required"):
+            last_result = run_once(args, project)
+            processed += int(last_result.get("terminal_reason") == "completed")
+            if not last_result.get("ok", True):
+                break
+            if last_result.get("terminal_reason") == "completed" and last_result.get("directive", {}).get("ask_user", {}).get("required"):
                 break
             cycles += 1
             if args.max_cycles and cycles >= args.max_cycles:
                 break
             time.sleep(max(1, args.interval))
-    finally:
-        lock.unlink(missing_ok=True)
-    return {"ok": True, "mission_id": state["mission_id"], "processed": processed, "stopped": True}
+    return {
+        "ok": bool(last_result.get("ok", True)) if last_result else True,
+        "mission_id": state["mission_id"], "processed": processed, "stopped": True,
+        "terminal_reason": last_result.get("terminal_reason", "stopped") if last_result else "stopped",
+    }
 
 
 def talk(args: argparse.Namespace, project: Path) -> dict[str, Any]:
     target = mission_dir(project, args.mission)
-    state = read_json(target / "mission-state.json")
-    session = state.get("session") or read_json(target / "session.json")
-    prompt = "Review the mission charter and current state, then discuss direction with the user. Do not implement."
-    if args.brief:
-        prompt += " Be brief and focus on the smallest useful decision. Open questions: " + json.dumps(state.get("open_questions", []), ensure_ascii=False)
-    command = [args.claude_bin]
-    command.extend(["--resume", session["id"]] if session.get("established") else ["--session-id", session["id"]])
-    command.extend(["--add-dir", str(project.resolve())])
-    if args.allow_repo_write:
-        command.extend(["--permission-mode", "acceptEdits"])
-    else:
-        scoped = str(target.resolve()).replace("\\", "/") + "/**"
-        command.extend([
-            "--permission-mode", "dontAsk", "--allowedTools", f"Read,Grep,Glob,Edit({scoped})",
-            "--disallowedTools", "Bash,NotebookEdit",
-        ])
-    command.append(prompt)
-    completed = subprocess.run(command, cwd=project)
-    if completed.returncode == 0 and not session.get("established"):
-        session["established"] = True
-        state["session"] = session
-        atomic_json(target / "session.json", session)
+    running, pid = serve_status(target)
+    if running:
+        raise MissionError(f"Mission talk cannot run while serve is active with PID {pid}.")
+    with file_lock(target / "lock" / "run-once.lock"):
+        state = read_json(target / "mission-state.json")
+        if state["status"] == "closed":
+            raise MissionError("Mission is closed.")
+        session = state.get("session") or read_json(target / "session.json")
+        charter_path = target / "charter.md"
+        original = charter_path.read_text(encoding="utf-8-sig")
+        prompt = "Review the mission charter and current state, then discuss direction with the user. Do not implement."
+        if args.brief:
+            prompt += " Be brief and focus on the smallest useful decision. Open questions: " + json.dumps(state.get("open_questions", []), ensure_ascii=False)
+        command = [args.claude_bin]
+        command.extend(["--resume", session["id"]] if session.get("established") else ["--session-id", session["id"]])
+        command.extend(["--add-dir", str(project.resolve())])
+        if args.allow_repo_write:
+            command.extend(["--permission-mode", "acceptEdits"])
+        else:
+            scoped = str(charter_path.resolve()).replace("\\", "/")
+            command.extend([
+                "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob,Edit",
+                "--allowedTools", f"Read,Grep,Glob,Edit({scoped})", "--safe-mode",
+                "--disallowedTools", "Write,Bash,NotebookEdit",
+            ])
+        command.append(prompt)
+        completed = subprocess.run(command, cwd=project)
+        current = charter_path.read_text(encoding="utf-8-sig")
+        if completed.returncode != 0:
+            if current != original:
+                atomic_text(charter_path, original)
+            reseed_session_state(target / "mission-state.json", state)
+            return {"ok": False, "returncode": completed.returncode, "allow_repo_write": args.allow_repo_write}
+        try:
+            validate_charter(current)
+        except MissionError:
+            atomic_text(charter_path, original)
+            reseed_session_state(target / "mission-state.json", state)
+            raise
+        if not session.get("established"):
+            session["established"] = True
+            state["session"] = session
+            atomic_json(target / "session.json", session)
+        new_hash = sha256_text(current)
+        if new_hash != state.get("charter_sha256"):
+            old_hash = state.get("charter_sha256")
+            append_journal(target / "journal.jsonl", {
+                "ts": utc_now(), "type": "charter_change", "seq": state.get("seq", 0),
+                "summary": "Charter changed during mission talk.", "sha256": new_hash,
+                "old_sha256": old_hash, "new_sha256": new_hash, "changed_by": "user_via_mission_talk",
+            })
+            state["charter_sha256"] = new_hash
         atomic_json(target / "mission-state.json", state)
-    elif completed.returncode != 0 and session.get("established"):
-        reseed_session_state(target / "mission-state.json", state)
-    current = (target / "charter.md").read_text(encoding="utf-8-sig")
-    new_hash = sha256_text(current)
-    if new_hash != state.get("charter_sha256"):
-        old_hash = state.get("charter_sha256")
-        append_journal(target / "journal.jsonl", {
-            "ts": utc_now(), "type": "charter_change", "seq": state.get("seq", 0),
-            "summary": "Charter changed during mission talk.", "sha256": new_hash,
-            "old_sha256": old_hash, "new_sha256": new_hash, "changed_by": "user_via_mission_talk",
-        })
-        state["charter_sha256"] = new_hash
-        atomic_json(target / "mission-state.json", state)
-    return {"ok": completed.returncode == 0, "returncode": completed.returncode, "allow_repo_write": args.allow_repo_write}
+        return {"ok": True, "returncode": 0, "allow_repo_write": args.allow_repo_write}
 
 
 def close_mission(args: argparse.Namespace, project: Path) -> dict[str, Any]:
     target = mission_dir(project, args.mission)
-    state = read_json(target / "mission-state.json")
-    state["status"] = "closed"
-    state["closed_at"] = utc_now()
-    atomic_json(target / "mission-state.json", state)
-    append_journal(target / "journal.jsonl", {"ts": state["closed_at"], "type": "note", "seq": state.get("seq", 0), "summary": "Mission closed.", "sha256": sha256_text("closed")})
+    with file_lock(target / "lock" / "request.lock"):
+        state = read_json(target / "mission-state.json")
+        if state["status"] != "closed":
+            state["status"] = "closing"
+            state["open_questions"] = []
+            state["close_requested_at"] = utc_now()
+            atomic_json(target / "mission-state.json", state)
+    max_live_timeout = max(int(settings["timeout"]) for settings in SUPERVISOR_DEPTHS.values())
+    with file_lock(target / "lock" / "run-once.lock", timeout_sec=max_live_timeout + 30):
+        with file_lock(target / "lock" / "request.lock"):
+            recover_commit_transaction(target)
+            state = read_json(target / "mission-state.json")
+            state["status"] = "closed"
+            state["closed_at"] = utc_now()
+            atomic_json(target / "mission-state.json", state)
+            append_journal(target / "journal.jsonl", {"ts": state["closed_at"], "type": "note", "seq": state.get("seq", 0), "summary": "Mission closed.", "sha256": sha256_text("closed")})
     return {"ok": True, "mission_id": state["mission_id"], "status": "closed"}
 
 
@@ -1274,6 +1374,8 @@ def build_parser() -> argparse.ArgumentParser:
         run.add_argument("--timeout-sec", type=int)
         run.add_argument("--claude-bin", default=os.environ.get("CLAUDE_BIN", "claude"))
         run.add_argument("--allow-paid-fable", action="store_true")
+        if name == "run-once":
+            run.add_argument("--retry-failed", action="store_true", help="Authorize one new paid attempt after inspecting the previous run artifacts.")
         run.add_argument("--interval", type=int, default=10)
         run.add_argument("--max-cycles", type=int, default=0, help=argparse.SUPPRESS)
 

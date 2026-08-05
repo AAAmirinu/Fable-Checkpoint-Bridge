@@ -306,7 +306,7 @@ function toolDefinitions() {
   const missionBaseProperties = {
     cwd: { type: "string", description: "Project cwd containing the mission." },
     mission: { type: "string", description: "Mission id. Omit to use active.txt." },
-    timeoutMs: { type: "integer", minimum: 1000, maximum: 120000, default: 60000 },
+    timeoutMs: { type: "integer", minimum: 1000, maximum: 3700000, default: 60000 },
   };
   const missionRequestInputSchema = {
     type: "object",
@@ -412,7 +412,8 @@ async function callTool(params) {
     if (args.preferredOption) command.push("--preferred-option", String(args.preferredOption));
     if (args.agentName) command.push("--agent-name", String(args.agentName));
     if (args.agentModel) command.push("--agent-model", String(args.agentModel));
-    return runAudit(command, args.timeoutMs || 60000, cwd);
+    const waitTimeoutMs = Number(args.waitSeconds || 0) * 1000 + 5000;
+    return runAudit(command, Math.max(args.timeoutMs || 60000, waitTimeoutMs), cwd);
   }
   if (name === "frontier_audit_mission_status") {
     const command = ["mission", "status"];

@@ -53,6 +53,16 @@ Expected matches are only documentation examples or redaction tests.
 - [ ] Verify the four `frontier_audit_mission_*` MCP tools are model-free and
   the existing eight tools and aliases remain unchanged.
 - [ ] Verify `mission serve` rejects Fable and enforces daily/mission cost caps.
+- [ ] Verify paused -> direct user note -> active, and that the note is blocking.
+- [ ] Verify mock never establishes a Claude session; first live uses
+  `--session-id`, successful later live calls use `--resume`.
+- [ ] Verify long OS-backed run/serve locks cannot be stolen by age and that
+  close recovers pending commit state before remaining closed.
+- [ ] Verify failed paid calls do not resend unless `--retry-failed` is explicit.
+- [ ] Verify MCP request/read are model-free and a requested wait cannot outlive
+  the Node child-process timeout.
+- [ ] Verify mission talk defaults to exact-charter edit scope and restores an
+  invalid or failed charter change.
 - [ ] Check npm and PyPI for any previously published old distribution name.
 - [ ] If an old distribution name was ever published, release a deprecated compatibility shim instead of abandoning its upgrade path.
 

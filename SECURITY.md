@@ -10,7 +10,8 @@ outbox, state, journal, or archived requests.
 
 The supervisor may inspect the selected project root. Keep credentials, auth
 tokens, and private keys out of repository files and mission messages. Mission
-talk is interactive and mission-directory-only by default; repository write
+talk is interactive and exact-`charter.md`-only by default; mission state,
+directives, ledgers, and locks remain outside its edit scope. Repository write
 access requires explicit `--allow-repo-write`.
 
 On macOS/Linux, mission runs request Claude Code's filesystem sandbox with a
